@@ -302,6 +302,7 @@ class DeploymentService:
     def check(self, name, cfg):
         state = self.status(name)
         try:
+            self._set(name, status='checking', error=None)
             head = remote_head(cfg)
             return self._set(name, repository=cfg['repository'], remote=head, checked_at=int(time.time()),
                              status='current' if state.get('installed') == head and state.get('installed_repository') == cfg['repository'] else 'available', error=None)

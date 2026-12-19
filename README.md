@@ -4,7 +4,7 @@
 
 Observatory brings deployment, routing, uptime, traffic, machine telemetry, file management and Ubuntu maintenance into one authenticated interface. It runs on ordinary Ubuntu hardware with a Python supervisor, Caddy and optional PHP-FPM. No Docker, Node.js runtime, external database or hosted monitoring service is required.
 
-> Personal project · `MerlinHof/home-server` · main · release 2.0
+> Personal project · `MerlinHof/home-server` · main · release 2.1
 
 ---
 
@@ -17,7 +17,7 @@ Observatory brings deployment, routing, uptime, traffic, machine telemetry, file
 | Websites | Static, Python, PHP, reverse-proxy and GitHub-managed sites; files, process controls and recoverable site removal |
 | Availability | Historical HTTPS checks, outage timeline and individual site availability |
 | Visitors | Page loads, privacy-preserving visitor counts, response codes, transferred bytes and HTTP errors |
-| Deployments | Check GitHub `main`, approve a specific revision or opt into automatic application updates; review server releases separately |
+| GitHub updates | Check and update each GitHub website directly in Websites; manage Observatory releases in Settings |
 | Security | Single password login, eight-hour session, CSRF protection, secure HTTPS cookie, logout, login throttling and explicit destructive-action confirmation |
 
 ## Getting started
@@ -176,7 +176,7 @@ You can configure a GitHub deployment at creation time or add a `github` block t
 | `interval_seconds` | 60–86400 seconds, default 300 |
 | `preserve` | Exact relative file or directory paths within local `website/`, including descendants |
 
-Once created, the Deployments panel shows the checked remote revision, installed revision, last check, result and update button. A manual deployment targets the **exact checked commit**, not a silently changed branch. If the branch changes while fetching, check again. Automatic mode checks and deploys a new `main` revision when possible. A failed check does not stop the running application.
+Once created, the website row in **Websites** shows its GitHub repository, revision, update status and policy. Select **Check GitHub** to check immediately. In manual mode, **Deploy** or **Update** appears on that row only when a new revision is available. The **Manual / Auto** control switches the update policy without editing JSON. New sites default to local-only; enable **Publish via HTTPS** in the creation dialog if they should be publicly routed. A manual deployment targets the **exact checked commit**, not a silently changed branch. If the branch changes while fetching, check again. Automatic mode checks and deploys a new `main` revision when possible. A failed check does not stop the running application.
 
 ### Why deployment won't overwrite your data
 
@@ -212,7 +212,7 @@ GitHub's SSH test can report successful authentication while denying interactive
 
 ## Observatory self-updates
 
-The Deployments tab checks the fixed public `MerlinHof/home-server` repository's `main` branch on a 15-minute interval. By default, the server release is **not installed automatically**. Select **Check now**, then **Update server** to approve an exact commit. To make pushing to `main` sufficient for future server updates, explicitly enable `server_updates.auto_update` in the local global configuration. Use this only for your own trusted, tested branch; a bad release can interrupt the control room. The manager validates the release and its current routing configuration, backs up changed platform files, applies only server source paths, and exits so systemd restarts it. No arbitrary repository can replace the server itself. Hosted sites and local config remain in place.
+The Observatory release card in **Settings** checks the fixed public `MerlinHof/home-server` repository's `main` branch on a 15-minute interval. By default, the server release is **not installed automatically**. Select **Check now**, then **Update server** to approve an exact commit. To make pushing to `main` sufficient for future server updates, enable **Automatic server updates** in Settings (or set `server_updates.auto_update` in the local global configuration). Use this only for your own trusted, tested branch; a bad release can interrupt the control room. The manager validates the release and its current routing configuration, backs up changed platform files, applies only server source paths, and exits so systemd restarts it. No arbitrary repository can replace the server itself. Hosted sites and local config remain in place.
 
 Private repositories do not have to become public: GitHub SSH deploy keys allow unattended read-only fetches. If the owner intentionally publishes the repository, the updater can instead use HTTPS without a key. Configure it under Server → Global configuration:
 

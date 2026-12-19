@@ -14,7 +14,7 @@ from server_manager import (CONTROL_COMMAND_DIR, HISTORY_FILE, MONITORING_SNAPSH
                             SITE_CONTROL_FILE, UPDATE_INSTALL_STATE_FILE,
                             atomic_json, load_server_config, read_json)
 from support.monitoring import MonitoringStore
-from support.deployments import DeploymentService, github_config
+from support.deployments import DeploymentService, github_config, server_update_config
 
 PORT, HOST = int(os.environ["SERVER_PORT"]), os.environ.get("SERVER_HOST", "0.0.0.0")
 STORE, HISTORY_CACHE, SESSIONS, LOGIN_FAILURES = MonitoringStore(
@@ -270,10 +270,10 @@ class Handler(SimpleHTTPRequestHandler):
             current = read_json(MONITORING_SNAPSHOT_FILE, {})
             current["update_install"] = read_json(UPDATE_INSTALL_STATE_FILE, {"status": "idle"})
             current["deployments"] = {}
-            for name, (cfg, _, _) in DEPLOYMENTS.targets().items():
+            for name, (cfg, _, runtime) in DEPLOYMENTS.targets().items():
                 state = DEPLOYMENTS.status(name)
                 current["deployments"][name] = {k: state.get(k) for k in ("installed", "remote", "status", "error", "checked_at", "deployed_at", "changed_files")}
-                current["deployments"][name].update(repository=cfg["repository"], auto_update=cfg["auto_update"], preserve=cfg["preserve"], transport=cfg["transport"], source=cfg["source"])
+                current["deployments"][name].update(repository=cfg["repository"], auto_update=cfg["auto_update"], preserve=cfg["preserve"], transport=cfg["transport"], source=cfg["source"], domain=runtime.get("domain"), runtime=runtime.get("type"), public=runtime.get("public", False))
             current["version"] = (SERVER_ROOT / "VERSION").read_text().strip() if (SERVER_ROOT / "VERSION").is_file() else "legacy"
             return self.json_response(200, {"current": current, "history": history_for(hours)})
         if parsed.path == "/api/files":
@@ -354,6 +354,28 @@ class Handler(SimpleHTTPRequestHandler):
             return self.json_response(200, {"ok": True})
         # Authenticated session + same-origin CSRF token authorise operations.
         # Password re-entry is reserved for changing the password itself.
+        if path == "/api/deployment-policy":
+            name, enabled = body.get("target"), body.get("auto_update")
+            if not isinstance(name, str) or name not in DEPLOYMENTS.targets() or type(enabled) is not bool:
+                return self.json_response(400, {"error": "Invalid update policy"})
+            if DEPLOYMENTS.status(name).get("status") == "deploying":
+                return self.json_response(409, {"error": "Wait until the deployment finishes"})
+            try:
+                with SITE_CREATE_LOCK:
+                    if name == "server":
+                        target = SERVER_ROOT / "config.json"
+                        config = read_json(target, {}); settings = dict(config.get("server_updates", {})); settings["auto_update"] = enabled
+                        server_update_config(settings); config["server_updates"] = settings
+                    else:
+                        target = site_path(name[5:], "config.json")
+                        config = read_json(target, {}); settings = dict(config.get("github", {})); settings["auto_update"] = enabled
+                        github_config(settings); config["github"] = settings
+                    atomic_bytes(target, (json.dumps(config, indent=2) + "\n").encode())
+                if enabled:
+                    atomic_json(CONTROL_COMMAND_DIR / f"{time.time_ns()}-deployment.json", {"site": name, "action": "github_check"}, 0o600)
+                return self.json_response(200, {"ok": True, "auto_update": enabled})
+            except (OSError, ValueError, TypeError) as error:
+                return self.json_response(400, {"error": str(error)})
         if path == "/api/deployment":
             name, action, revision = body.get("target"), body.get("action"), body.get("revision")
             if not isinstance(name, str) or name not in DEPLOYMENTS.targets() or action not in {"check", "deploy"}:
@@ -516,6 +538,11 @@ class Handler(SimpleHTTPRequestHandler):
                             if site_type == "python": relative_path(cfg["entrypoint"])
                             elif cfg["root"] != ".": relative_path(cfg["root"])
                             atomic_json(config_file, cfg, 0o600)
+                        config_file = temporary / "config.json"
+                        cfg = read_json(config_file, {})
+                        if type(body.get("public", False)) is not bool: raise ValueError("Invalid publication setting")
+                        cfg["public"] = body.get("public", False)
+                        atomic_json(config_file, cfg, 0o600)
                         os.rename(temporary, destination)
                     finally:
                         if temporary.exists(): shutil.rmtree(temporary, ignore_errors=True)

@@ -251,6 +251,8 @@ def load_sites() -> dict[str, dict[str, Any]]:
             if duplicates:
                 raise ValueError(f"domain is already used by another site: {sorted(duplicates)[0]}")
             website = (folder / "website").resolve()
+            if kind == "static" and "github" in cfg and website.is_dir() and not any(website.iterdir()):
+                continue  # First deployment pending, do not publish an empty root.
             port = None
             entry = None
             upstream = None
@@ -959,21 +961,22 @@ class Manager:
             except Exception as error:
                 log.warning("Deployment %s: %s", name, error)
             finally:
-                self.deploy_results.put((name, changed))
+                self.deploy_results.put((name, action, changed))
                 self.deploy_requests.task_done()
 
     def queue_deployment(self, name, action, revision=None):
-        if name in self.deploy_pending: return
+        key = (name, action)
+        if key in self.deploy_pending: return
         try:
             self.deploy_requests.put_nowait((name, action, revision))
-            self.deploy_pending.add(name)
+            self.deploy_pending.add(key)
         except queue.Full: log.warning("Deployment queue is full")
 
     def tick_deployments(self):
         while True:
-            try: name, changed = self.deploy_results.get_nowait()
+            try: name, action, changed = self.deploy_results.get_nowait()
             except queue.Empty: break
-            self.deploy_pending.discard(name)
+            self.deploy_pending.discard((name, action))
             if changed and name == "server":
                 self.monitoring.event("server_updated", "Server release applied; restarting manager")
                 self.running = False
@@ -987,7 +990,7 @@ class Manager:
                 self.reconcile()
         for name, (cfg, _, _) in self.deployments.targets().items():
             state = self.deployments.status(name)
-            if time.time() - state.get("checked_at", 0) >= cfg["interval_seconds"]:
+            if not any(target == name for target, _ in self.deploy_pending) and time.time() - (state.get("checked_at") or 0) >= cfg["interval_seconds"]:
                 self.queue_deployment(name, "check")
 
     def stop(self, *_: Any) -> None:

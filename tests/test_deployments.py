@@ -1,4 +1,5 @@
 import io
+import os
 import json
 from pathlib import Path
 import subprocess
@@ -7,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from support.deployments import (apply_overlay, digest, extract_archive, github_config, is_protected,
-                                 relative_path, self_allowed, restore, DeploymentService, remote_head, server_update_config)
+                                 relative_path, self_allowed, restore, DeploymentService, remote_head, server_update_config, fetch_snapshot)
 
 
 class DeploymentTests(unittest.TestCase):
@@ -97,6 +98,37 @@ class DeploymentTests(unittest.TestCase):
         self.assertTrue(automatic['auto_update']); self.assertEqual(automatic['identity'], '')
         with self.assertRaises(ValueError): server_update_config({'repository':'other/repo'})
 
+    def test_real_git_snapshot_and_two_revisions(self):
+        repo = self.base / 'repository'
+        repo.mkdir()
+        def git(*args):
+            return subprocess.check_output(['git', '-C', str(repo), *args], stderr=subprocess.DEVNULL).decode().strip()
+        git('init', '-b', 'main')
+        git('config', 'user.name', 'Test')
+        git('config', 'user.email', 'test@example.invalid')
+        self.write(repo, 'index.html', 'first')
+        self.write(repo, 'data/users.json', 'ignored even when tracked')
+        git('add', '.'); git('commit', '-m', 'first')
+        cfg = github_config({'repository': 'owner/project', 'preserve': ['custom.json']})
+        env = dict(os.environ, GIT_ALLOW_PROTOCOL='file')
+        with patch('support.deployments.git_options', return_value=(str(repo), env)):
+            first = remote_head(cfg)
+            work = self.base / 'fetch1'; work.mkdir()
+            files = fetch_snapshot(cfg, first, work, self.stage)
+            self.assertEqual(list(files), ['index.html'])
+            apply_overlay(self.target, self.stage, files, {}, self.backup)
+            self.write(self.target, 'data/users.json', 'real users')
+            self.write(repo, 'index.html', 'second')
+            git('add', '.'); git('commit', '-m', 'second')
+            second = remote_head(cfg)
+            self.assertNotEqual(first, second)
+            work2 = self.base / 'fetch2'; work2.mkdir()
+            stage2 = self.base / 'stage2'
+            updated = fetch_snapshot(cfg, second, work2, stage2)
+            apply_overlay(self.target, stage2, updated, files, self.base / 'backup2')
+            self.assertEqual((self.target / 'index.html').read_text(), 'second')
+            self.assertEqual((self.target / 'data/users.json').read_text(), 'real users')
+    
     def test_remote_revision(self):
         cfg=github_config({'repository':'owner/project'})
         sha='a'*40
