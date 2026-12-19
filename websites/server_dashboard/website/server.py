@@ -15,6 +15,7 @@ from server_manager import (CONTROL_COMMAND_DIR, HISTORY_FILE, MONITORING_SNAPSH
                             atomic_json, load_server_config, read_json)
 from support.monitoring import MonitoringStore
 from support.deployments import DeploymentService, github_config, server_update_config
+from support import still_migration
 
 PORT, HOST = int(os.environ["SERVER_PORT"]), os.environ.get("SERVER_HOST", "0.0.0.0")
 STORE, HISTORY_CACHE, SESSIONS, LOGIN_FAILURES = MonitoringStore(
@@ -274,6 +275,10 @@ class Handler(SimpleHTTPRequestHandler):
                 state = DEPLOYMENTS.status(name)
                 current["deployments"][name] = {k: state.get(k) for k in ("installed", "remote", "status", "error", "checked_at", "deployed_at", "changed_files")}
                 current["deployments"][name].update(repository=cfg["repository"], auto_update=cfg["auto_update"], preserve=cfg["preserve"], transport=cfg["transport"], source=cfg["source"], domain=runtime.get("domain"), runtime=runtime.get("type"), public=runtime.get("public", False))
+            current["still_conversion"] = {"eligible": still_migration.eligible(SERVER_ROOT)}
+            conversion = DEPLOYMENTS.status(still_migration.NAME)
+            if current["still_conversion"]["eligible"]:
+                current["still_conversion"].update(status=conversion.get("status"), error=conversion.get("error"))
             current["version"] = (SERVER_ROOT / "VERSION").read_text().strip() if (SERVER_ROOT / "VERSION").is_file() else "legacy"
             return self.json_response(200, {"current": current, "history": history_for(hours)})
         if parsed.path == "/api/files":
@@ -354,6 +359,14 @@ class Handler(SimpleHTTPRequestHandler):
             return self.json_response(200, {"ok": True})
         # Authenticated session + same-origin CSRF token authorise operations.
         # Password re-entry is reserved for changing the password itself.
+        if path == "/api/convert-still":
+            if not still_migration.eligible(SERVER_ROOT):
+                return self.json_response(400, {"error": "Still is not eligible for conversion"})
+            if DEPLOYMENTS.status(still_migration.NAME).get("status") == "deploying":
+                return self.json_response(409, {"error": "Conversion already running"})
+            atomic_json(CONTROL_COMMAND_DIR / f"{time.time_ns()}-still-conversion.json",
+                        {"site": still_migration.NAME, "action": "convert_still"}, 0o600)
+            return self.json_response(202, {"ok": True})
         if path == "/api/deployment-policy":
             name, enabled = body.get("target"), body.get("auto_update")
             if not isinstance(name, str) or name not in DEPLOYMENTS.targets() or type(enabled) is not bool:

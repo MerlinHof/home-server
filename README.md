@@ -4,7 +4,7 @@
 
 Observatory brings deployment, routing, uptime, traffic, machine telemetry, file management and Ubuntu maintenance into one authenticated interface. It runs on ordinary Ubuntu hardware with a Python supervisor, Caddy and optional PHP-FPM. No Docker, Node.js runtime, external database or hosted monitoring service is required.
 
-> Personal project · `MerlinHof/home-server` · main · release 2.1
+> Personal project · `MerlinHof/home-server` · main · release 2.1.1
 
 ---
 
@@ -177,6 +177,8 @@ You can configure a GitHub deployment at creation time or add a `github` block t
 | `preserve` | Exact relative file or directory paths within local `website/`, including descendants |
 
 Once created, the website row in **Websites** shows its GitHub repository, revision, update status and policy. Select **Check GitHub** to check immediately. In manual mode, **Deploy** or **Update** appears on that row only when a new revision is available. The **Manual / Auto** control switches the update policy without editing JSON. New sites default to local-only; enable **Publish via HTTPS** in the creation dialog if they should be publicly routed. A manual deployment targets the **exact checked commit**, not a silently changed branch. If the branch changes while fetching, check again. Automatic mode checks and deploys a new `main` revision when possible. A failed check does not stop the running application.
+
+**Existing Still installation:** If the legacy Still Journal site is detected, a one-time **Convert to GitHub** button appears in its website row. It validates the public repository, backs up both SQLite databases, archives the original code and configuration, and links the existing site to automatic updates. Unexpected protected files stop the conversion rather than risking user data.
 
 ### Why deployment won't overwrite your data
 
