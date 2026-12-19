@@ -1,0 +1,23 @@
+{
+  "monitoring": {
+    "snapshot_seconds": 5
+  },
+  "server_control": {
+    "max_upload_size_gb": 10
+  },
+  "manager": {
+    "site_scan_seconds": 60,
+    "ddns_refresh_seconds": 300,
+    "extended_metrics_seconds": 15,
+    "health_check_seconds": 15,
+    "history_sample_seconds": 15
+  },
+  "python": {
+    "port_min": 8099,
+    "port_max": 8999
+  },
+  "logs": {
+    "backend_max_mb": 10,
+    "backend_backups": 5
+  }
+}
