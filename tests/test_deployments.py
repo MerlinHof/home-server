@@ -129,6 +129,35 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual((self.target / 'index.html').read_text(), 'second')
             self.assertEqual((self.target / 'data/users.json').read_text(), 'real users')
     
+    def test_partial_clone_downloads_only_required_blobs(self):
+        repo = self.base / 'partial-repo'
+        repo.mkdir()
+        def git(*args):
+            return subprocess.check_output(['git', '-C', str(repo), *args], stderr=subprocess.DEVNULL).decode().strip()
+        git('init', '-b', 'main')
+        git('config', 'user.name', 'Test')
+        git('config', 'user.email', 'test@example.invalid')
+        git('config', 'uploadpack.allowFilter', 'true')
+        git('config', 'uploadpack.allowAnySHA1InWant', 'true')
+        large = os.urandom(2 * 1024 * 1024)
+        (repo / 'photos').mkdir(); (repo / 'photos' / 'large.bin').write_bytes(large)
+        (repo / 'same.bin').write_bytes(large)
+        (self.target / 'same.bin').write_bytes(large)
+        self.write(repo, 'index.html', 'new')
+        git('add', '.'); git('commit', '-m', 'first')
+        cfg = github_config({'repository': 'owner/project', 'preserve': ['photos']})
+        env = dict(os.environ, GIT_ALLOW_PROTOCOL='file')
+        work = self.base / 'partial-fetch'; work.mkdir()
+        with patch('support.deployments.git_options', return_value=(repo.as_uri(), env)):
+            first = remote_head(cfg)
+            files = fetch_snapshot(cfg, first, work, self.stage, local_root=self.target)
+        self.assertEqual(set(files), {'same.bin', 'index.html'})
+        self.assertEqual((self.stage / 'same.bin').read_bytes(), large)
+        self.assertEqual((self.stage / 'index.html').read_text(), 'new')
+        pack_bytes = sum(p.stat().st_size for p in (work / 'clone/.git/objects/pack').glob('*.pack'))
+        self.assertLess(pack_bytes, 100_000, 'Protected and unchanged blobs must not be downloaded')
+        self.assertFalse((self.stage / 'photos').exists())
+
     def test_remote_revision(self):
         cfg=github_config({'repository':'owner/project'})
         sha='a'*40

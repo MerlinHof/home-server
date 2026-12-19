@@ -122,10 +122,13 @@ def git_options(cfg: dict):
     return url, env
 
 
-def run_git(args: list[str], cfg: dict, cwd: Path | None = None, timeout=90, output=None):
+def run_git(args: list[str], cfg: dict, cwd: Path | None = None, timeout=90, output=None,
+            input_data=None, no_lazy=False):
     _, env = git_options(cfg)
+    if no_lazy: env['GIT_NO_LAZY_FETCH'] = '1'
+    options = {'input': input_data} if input_data is not None else {'stdin': subprocess.DEVNULL}
     result = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', *args], cwd=cwd, env=env,
-                            stdin=subprocess.DEVNULL, stdout=output or subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+                            stdout=output or subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, **options)
     if result.returncode:
         raise ValueError('GitHub request failed. Check repository access, network and SSH key/known_hosts.')
     return result.stdout
@@ -166,19 +169,119 @@ def extract_archive(archive: Path, dest: Path, *, source='.', allowed=lambda p: 
     return files
 
 
-def fetch_snapshot(cfg: dict, expected: str, work: Path, dest: Path, *, self_update=False):
+def git_blob_id(path: Path, algorithm='sha1'):
+    size = path.stat().st_size
+    h = hashlib.new(algorithm)
+    h.update(f'blob {size}\0'.encode())
+    with path.open('rb') as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b''): h.update(chunk)
+    return h.hexdigest()
+
+
+def fetch_snapshot(cfg: dict, expected: str, work: Path, dest: Path, *, self_update=False, local_root=None):
+    """Fetch tree metadata first; download only blobs not already identical locally.
+
+    No checkout, filters, repository hooks or build commands execute. The fully
+    staged tree still passes the existing SHA-256 manifest and overlay checks.
+    """
     url, _ = git_options(cfg)
     clone = work / 'clone'
-    run_git(['clone', '--no-checkout', '--depth=1', '--single-branch', '--branch', BRANCH, '--', url, str(clone)], cfg)
+    run_git(['clone', '--filter=blob:none', '--no-checkout', '--depth=1', '--single-branch',
+             '--branch', BRANCH, '--', url, str(clone)], cfg, timeout=300)
     actual = run_git(['rev-parse', 'HEAD'], cfg, cwd=clone).decode().strip()
     if actual != expected: raise ValueError('Main changed after the check; check again before deploying')
-    # Submodules are not downloaded, and symlinks are refused.
+    algorithm = 'sha256' if len(actual) == 64 else 'sha1'
     tree = run_git(['ls-tree', '-r', '-z', 'HEAD'], cfg, cwd=clone)
-    if any(line.startswith(b'160000 ') for line in tree.split(b'\0')): raise ValueError('Git submodules are not supported')
-    archive = work / 'source.tar'
-    with archive.open('wb') as f: run_git(['archive', '--format=tar', 'HEAD'], cfg, cwd=clone, output=f)
     allowed = self_allowed if self_update else lambda p: not is_protected(p, cfg['preserve'])
-    return extract_archive(archive, dest, source=cfg['source'], allowed=allowed)
+    prefix = '' if cfg['source'] == '.' else cfg['source'] + '/'
+    entries = {}
+    for entry in tree.split(b'\0'):
+        if not entry: continue
+        header, raw = entry.split(b'\t', 1)
+        mode, kind, oid = header.decode('ascii').split()
+        if mode == '160000': raise ValueError('Git submodules are not supported')
+        path = relative_path(raw.decode('utf-8'))
+        if prefix and not path.startswith(prefix): continue
+        rel = path[len(prefix):]
+        if not rel or not allowed(rel): continue
+        if mode not in {'100644', '100755'} or kind != 'blob':
+            raise ValueError(f'Repository contains a symlink or unsupported entry: {rel}')
+        if not re.fullmatch(r'[0-9a-f]{40,64}', oid) or len(oid) != len(actual) or rel in entries:
+            raise ValueError('Invalid Git tree entry')
+        entries[rel] = (oid, mode)
+        if len(entries) > MAX_FILES: raise ValueError('Repository exceeds deployment file limit')
+    if not entries: raise ValueError('No deployable files found in selected repository folder')
+    dest.mkdir(parents=True, exist_ok=True)
+    total, files, missing = 0, {}, {}
+    for rel, (oid, mode) in entries.items():
+        local = safe_target(local_root, rel) if local_root is not None else None
+        target = safe_target(dest, rel)
+        if local is not None and local.is_file() and git_blob_id(local, algorithm) == oid:
+            size = local.stat().st_size
+            if total + size > MAX_BYTES: raise ValueError('Repository exceeds deployment size limit')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(local, target)
+            if git_blob_id(target, algorithm) == oid:
+                target.chmod(0o755 if mode == '100755' else 0o644)
+                files[rel] = digest(target)
+                total += size
+                continue
+            target.unlink()
+        missing.setdefault(oid, []).append((rel, mode))
+    if not missing: return files
+    ids = list(missing)
+    def batch_input(objects):
+        return ('\n'.join(objects) + '\n').encode('ascii')
+    def sizes():
+        result = run_git(['cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'],
+                         cfg, cwd=clone, input_data=batch_input(ids), no_lazy=True)
+        return {parts[0]: (int(parts[2]) if len(parts) == 3 and parts[1] == 'blob' else None)
+                for line in result.decode('ascii').splitlines() if (parts := line.split())}
+    available = sizes()
+    absent = [oid for oid in ids if available.get(oid) is None]
+    if absent:
+        # The same bulk object-fetch protocol used by Git's own partial-clone
+        # promisor remote: only explicitly requested blob IDs are downloaded.
+        run_git(['-c', 'fetch.negotiationAlgorithm=noop', 'fetch', 'origin', '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no',
+                 '--filter=blob:none', '--stdin'], cfg, cwd=clone,
+                timeout=300, input_data=batch_input(absent), no_lazy=True)
+        available = sizes()
+    for oid in ids:
+        size = available.get(oid)
+        if size is None or size < 0: raise ValueError('GitHub did not return every requested file')
+        total += size * len(missing[oid])
+        if total > MAX_BYTES: raise ValueError('Repository exceeds deployment size limit')
+    batch = work / 'blobs'
+    with batch.open('wb') as out:
+        run_git(['cat-file', '--batch'], cfg, cwd=clone, timeout=300, output=out,
+                input_data=batch_input(ids), no_lazy=True)
+    with batch.open('rb') as source:
+        for oid in ids:
+            size = available[oid]
+            if source.readline() != f'{oid} blob {size}\n'.encode():
+                raise ValueError('Unexpected Git blob stream')
+            rel, mode = missing[oid][0]
+            first = safe_target(dest, rel)
+            first.parent.mkdir(parents=True, exist_ok=True)
+            with first.open('xb') as out:
+                left = size
+                while left:
+                    chunk = source.read(min(left, 1024 * 1024))
+                    if not chunk: raise ValueError('Truncated Git blob')
+                    out.write(chunk)
+                    left -= len(chunk)
+            if source.read(1) != b'\n' or git_blob_id(first, algorithm) != oid:
+                raise ValueError('Git blob integrity check failed')
+            sha = digest(first)
+            first.chmod(0o755 if mode == '100755' else 0o644)
+            files[rel] = sha
+            for rel, mode in missing[oid][1:]:
+                target = safe_target(dest, rel)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(first, target)
+                target.chmod(0o755 if mode == '100755' else 0o644)
+                files[rel] = sha
+    return files
 
 
 def atomic_copy(source: Path, target: Path):
@@ -318,7 +421,7 @@ class DeploymentService:
         try:
             with tempfile.TemporaryDirectory(prefix='fetch-', dir=self.state_dir) as tmp:
                 work = Path(tmp); staged = work / 'staged'; is_self = name == 'server'
-                files = fetch_snapshot(cfg, expected, work, staged, self_update=is_self)
+                files = fetch_snapshot(cfg, expected, work, staged, self_update=is_self, local_root=target)
                 if is_self: self_validate(staged)
                 elif runtime_cfg.get('type') == 'python':
                     validate_python(staged)

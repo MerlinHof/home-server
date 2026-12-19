@@ -4,7 +4,7 @@
 
 Observatory brings deployment, routing, uptime, traffic, machine telemetry, file management and Ubuntu maintenance into one authenticated interface. It runs on ordinary Ubuntu hardware with a Python supervisor, Caddy and optional PHP-FPM. No Docker, Node.js runtime, external database or hosted monitoring service is required.
 
-> Personal project · `MerlinHof/home-server` · main · release 2.1
+> Personal project · `MerlinHof/home-server` · main · release 2.1.3
 
 ---
 
@@ -176,7 +176,7 @@ You can configure a GitHub deployment at creation time or add a `github` block t
 | `interval_seconds` | 60–86400 seconds, default 300 |
 | `preserve` | Exact relative file or directory paths within local `website/`, including descendants |
 
-Once created, the website row in **Websites** shows its GitHub repository, revision, update status and policy. Select **Check GitHub** to check immediately. In manual mode, **Deploy** or **Update** appears on that row only when a new revision is available. The **Manual / Auto** control switches the update policy without editing JSON. New sites default to local-only; enable **Publish via HTTPS** in the creation dialog if they should be publicly routed. A manual deployment targets the **exact checked commit**, not a silently changed branch. If the branch changes while fetching, check again. Automatic mode checks and deploys a new `main` revision when possible. A failed check does not stop the running application.
+Once created, the website row in **Websites** shows its GitHub repository, revision, update status and policy. Select **Check GitHub** to check immediately. In manual mode, **Deploy** or **Update** appears on that row only when a new revision is available. The **Manual / Auto** control switches the update policy without editing JSON. New sites default to local-only; enable **Publish via HTTPS** in the creation dialog if they should be publicly routed. A manual deployment targets the **exact checked commit**, not a silently changed branch. If the branch changes while fetching, check again. Automatic mode checks and deploys a new `main` revision when possible. The updater fetches Git tree metadata using a blob-filtered shallow clone, reuses byte-identical local files, and downloads only missing or changed Git blobs. Protected paths are excluded before blob retrieval. Only changed managed files are written; unchanged files are not replaced. A failed check does not stop the running application.
 
 ### Why deployment won't overwrite your data
 
