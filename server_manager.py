@@ -36,7 +36,7 @@ from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 
 from support.monitoring import MonitoringStore
-from support.deployments import DeploymentService, github_config
+from support.deployments import DeploymentService, github_config, server_update_config
 from support.php_runtime import PHP_PACKAGES, PHP_SOCKET, fpm_running, fpm_service
 
 ROOT = Path(__file__).resolve().parent
@@ -65,13 +65,15 @@ def load_server_config() -> dict[str, Any]:
         raise SystemExit(f"Invalid {SERVER_CONFIG_FILE}: {exc}") from exc
     if not isinstance(data, dict):
         raise SystemExit(f"Invalid {SERVER_CONFIG_FILE}: root must be an object")
-    allowed = {"monitoring", "manager", "python", "logs", "server_control"}
+    allowed = {"monitoring", "manager", "python", "logs", "server_control", "server_updates"}
     unknown = set(data) - allowed
     if unknown:
         raise SystemExit(f"Invalid {SERVER_CONFIG_FILE}: unknown section {sorted(unknown)[0]!r}")
     for section in allowed:
         if not isinstance(data.get(section, {}), dict):
             raise SystemExit(f"Invalid {SERVER_CONFIG_FILE}: {section!r} must be an object")
+    try: server_update_config(data.get("server_updates", {}))
+    except ValueError as error: raise SystemExit(f"Invalid {SERVER_CONFIG_FILE}: {error}") from error
     numeric_limits = {
         "monitoring": {"snapshot_seconds": (1, 60)},
         "manager": {"ddns_refresh_seconds": (60, 86400), "history_sample_seconds": (5, 3600), "extended_metrics_seconds": (5, 3600), "site_scan_seconds": (10, 3600), "health_check_seconds": (15, 86400)},
@@ -950,7 +952,7 @@ class Manager:
                 cfg, target, runtime_cfg = self.deployments.targets()[name]
                 if action == "check":
                     status = self.deployments.check(name, cfg)
-                    if name != "server" and cfg["auto_update"] and status.get("status") == "available":
+                    if cfg["auto_update"] and status.get("status") == "available":
                         changed = self.deployments.deploy(name, cfg, target, runtime_cfg, status["remote"])
                 elif action == "deploy":
                     changed = self.deployments.deploy(name, cfg, target, runtime_cfg, revision)

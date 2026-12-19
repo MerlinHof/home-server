@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from support.deployments import (apply_overlay, digest, extract_archive, github_config, is_protected,
-                                 relative_path, self_allowed, restore, DeploymentService, remote_head)
+                                 relative_path, self_allowed, restore, DeploymentService, remote_head, server_update_config)
 
 
 class DeploymentTests(unittest.TestCase):
@@ -89,6 +89,13 @@ class DeploymentTests(unittest.TestCase):
         self.assertTrue(self_allowed('websites/server_dashboard/website/app.js'))
         for path in ['config.json','websites/server_dashboard/config.json','websites/another/website/app.js','.server_runtime/state.json','support/.env']:
             self.assertFalse(self_allowed(path))
+
+    def test_self_updates_opt_in_and_fixed_repo(self):
+        manual = server_update_config({})
+        self.assertFalse(manual['auto_update']); self.assertEqual(manual['repository'], 'MerlinHof/home-server'); self.assertEqual(manual['transport'], 'https')
+        automatic = server_update_config({'auto_update': True, 'transport':'https'})
+        self.assertTrue(automatic['auto_update']); self.assertEqual(automatic['identity'], '')
+        with self.assertRaises(ValueError): server_update_config({'repository':'other/repo'})
 
     def test_remote_revision(self):
         cfg=github_config({'repository':'owner/project'})

@@ -4,7 +4,7 @@
 
 Observatory brings deployment, routing, uptime, traffic, machine telemetry, file management and Ubuntu maintenance into one authenticated interface. It runs on ordinary Ubuntu hardware with a Python supervisor, Caddy and optional PHP-FPM. No Docker, Node.js runtime, external database or hosted monitoring service is required.
 
-> Private project · `MerlinHof/home-server` · main · release 2.0
+> Personal project · `MerlinHof/home-server` · main · release 2.0
 
 ---
 
@@ -27,8 +27,7 @@ Observatory brings deployment, routing, uptime, traffic, machine telemetry, file
 Use a separate checkout of this repository, **not** a clone over your current installation:
 
 ```bash
-# Requires read access to the private repository (see SSH credentials below).
-git clone git@github.com:MerlinHof/home-server.git ~/Desktop/Observatory-release
+git clone https://github.com/MerlinHof/home-server.git ~/Desktop/Observatory-release
 cd ~/Desktop/Observatory-release
 python3 install_release.py --target "$HOME/Desktop/Server" --revision "$(git rev-parse HEAD)"
 sudo systemctl restart server-manager
@@ -43,7 +42,7 @@ After restarting, open **http://localhost:8099** on the host or your existing HT
 Requirements: Ubuntu 26.04, Python 3, Git, an ordinary desktop user, and the ability to administer system services. Caddy 2.10+, PHP-FPM, ACL tools and Git are installed by the platform installer. Run the initial setup only on a machine you administer.
 
 ```bash
-git clone git@github.com:MerlinHof/home-server.git ~/Desktop/Server
+git clone https://github.com/MerlinHof/home-server.git ~/Desktop/Server
 cd ~/Desktop/Server
 # Review config.json and websites/server_dashboard/config.json first.
 python3 server_manager.py check
@@ -197,7 +196,7 @@ For an existing site, matching existing files may be adopted, but a first deploy
 Provision a separate **read-only deploy key** for each private repository. Do this as the account running `server-manager`, not root. The noninteractive updater never asks for GitHub credentials and stores no token in the site configuration.
 
 ```bash
-# Example for the Observatory's own private repository:
+# Example for a private repository (if needed):
 mkdir -p ~/.ssh && chmod 700 ~/.ssh
 ssh-keygen -t ed25519 -f ~/.ssh/home-server-deploy -C observatory-deploy -N ''
 cat ~/.ssh/home-server-deploy.pub
@@ -213,7 +212,19 @@ GitHub's SSH test can report successful authentication while denying interactive
 
 ## Observatory self-updates
 
-The Deployments tab checks the fixed private `MerlinHof/home-server` repository's `main` branch on a 15-minute interval. The server release is **never installed automatically**. Select **Check now**, then **Update server** to approve an exact commit. The manager validates the release and its current routing configuration, backs up changed platform files, applies only server source paths, and exits so systemd restarts it. No arbitrary repository can replace the server itself. Hosted sites and local config remain in place.
+The Deployments tab checks the fixed public `MerlinHof/home-server` repository's `main` branch on a 15-minute interval. By default, the server release is **not installed automatically**. Select **Check now**, then **Update server** to approve an exact commit. To make pushing to `main` sufficient for future server updates, explicitly enable `server_updates.auto_update` in the local global configuration. Use this only for your own trusted, tested branch; a bad release can interrupt the control room. The manager validates the release and its current routing configuration, backs up changed platform files, applies only server source paths, and exits so systemd restarts it. No arbitrary repository can replace the server itself. Hosted sites and local config remain in place.
+
+Private repositories do not have to become public: GitHub SSH deploy keys allow unattended read-only fetches. If the owner intentionally publishes the repository, the updater can instead use HTTPS without a key. Configure it under Server → Global configuration:
+
+```json
+"server_updates": {
+  "transport": "https",
+  "auto_update": false,
+  "interval_seconds": 900
+}
+```
+
+Keep `auto_update` false for one-click approval, or set it true for push-to-main deployment. Public HTTPS is the default and needs no credentials. If the repository becomes private, set `transport` to `ssh` and `identity` to a local read-only deploy-key filename. This fixed repository cannot be changed through configuration.
 
 The self-update scope includes server code, support modules/templates, Observatory assets, tests and documentation; it excludes both deployed configuration files, application directories and runtime data. The already-installed root-owned helper is not updated automatically. If a release changes that helper or systemd setup, review and rerun the installer manually rather than executing remotely supplied code as root without review.
 

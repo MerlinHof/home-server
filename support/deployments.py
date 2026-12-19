@@ -59,6 +59,16 @@ def github_config(value: dict) -> dict:
             'interval_seconds': interval, 'preserve': sorted({relative_path(p.rstrip('/')) for p in preserve}), 'source': source}
 
 
+def server_update_config(settings: dict) -> dict:
+    if not isinstance(settings, dict) or set(settings) - {'transport', 'identity', 'auto_update', 'interval_seconds'}:
+        raise ValueError('server_updates accepts only transport, identity, auto_update and interval_seconds')
+    transport = settings.get('transport', 'https')
+    return github_config({'repository': SERVER_REPOSITORY, 'transport': transport,
+                          'identity': settings.get('identity', 'home-server-deploy' if transport == 'ssh' else ''),
+                          'auto_update': settings.get('auto_update', False),
+                          'interval_seconds': settings.get('interval_seconds', 900)})
+
+
 def is_protected(path: str, extra=()) -> bool:
     parts = PurePosixPath(path).parts
     # Disallow private files and likely mutable databases even if tracked by Git.
@@ -285,8 +295,8 @@ class DeploymentService:
                     if cfg.get('type') not in {'static', 'python', 'php'}: continue
                     targets['site-'+folder.name] = (github_config(cfg['github']), folder / 'website', cfg)
             except (OSError, ValueError, TypeError): continue
-        key = Path.home() / '.ssh' / 'home-server-deploy'
-        targets['server'] = (github_config({'repository': SERVER_REPOSITORY, 'transport': 'ssh', 'identity': key.name, 'interval_seconds': 900}), self.root, {})
+        settings = read_state(self.root / 'config.json').get('server_updates', {})
+        targets['server'] = (server_update_config(settings), self.root, {})
         return targets
 
     def check(self, name, cfg):
