@@ -18,6 +18,7 @@ from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import platform
+import queue
 import pwd
 import re
 import shutil
@@ -35,6 +36,7 @@ from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 
 from support.monitoring import MonitoringStore
+from support.deployments import DeploymentService, github_config
 from support.php_runtime import PHP_PACKAGES, PHP_SOCKET, fpm_running, fpm_service
 
 ROOT = Path(__file__).resolve().parent
@@ -70,6 +72,20 @@ def load_server_config() -> dict[str, Any]:
     for section in allowed:
         if not isinstance(data.get(section, {}), dict):
             raise SystemExit(f"Invalid {SERVER_CONFIG_FILE}: {section!r} must be an object")
+    numeric_limits = {
+        "monitoring": {"snapshot_seconds": (1, 60)},
+        "manager": {"ddns_refresh_seconds": (60, 86400), "history_sample_seconds": (5, 3600), "extended_metrics_seconds": (5, 3600), "site_scan_seconds": (10, 3600), "health_check_seconds": (15, 86400)},
+        "python": {"port_min": (1024, 65535), "port_max": (1024, 65535)},
+        "logs": {"backend_max_mb": (1, 1024), "backend_backups": (1, 50)},
+    }
+    for section, keys in numeric_limits.items():
+        for key, (lo, hi) in keys.items():
+            if key in data.get(section, {}):
+                value = data[section][key]
+                if type(value) is not int or not lo <= value <= hi:
+                    raise SystemExit(f"Invalid {SERVER_CONFIG_FILE}: {section}.{key} must be an integer from {lo} to {hi}")
+    if data.get("python", {}).get("port_min", 8099) > data.get("python", {}).get("port_max", 8999):
+        raise SystemExit(f"Invalid {SERVER_CONFIG_FILE}: python.port_min must not exceed python.port_max")
     upload_gb = data.get("server_control", {}).get("max_upload_size_gb", 10)
     if isinstance(upload_gb, bool) or not isinstance(upload_gb, int) or not 1 <= upload_gb <= 100:
         raise SystemExit(f"Invalid {SERVER_CONFIG_FILE}: server_control.max_upload_size_gb must be an integer from 1 to 100")
@@ -181,7 +197,11 @@ def load_sites() -> dict[str, dict[str, Any]]:
             kind = cfg.get("type")
             if kind not in {"python", "php", "static", "proxy"}:
                 raise ValueError("type must be 'python', 'php', 'static' or 'proxy'")
-            common = {"public", "domain", "aliases", "type", "health_path", "ddns", "security", "note"}
+            common = {"public", "domain", "aliases", "type", "health_path", "ddns", "security", "note", "github"}
+            if "github" in cfg:
+                if kind not in {"static", "python", "php"} or folder.name == "server_dashboard":
+                    raise ValueError("GitHub deployments require a static, Python or PHP website")
+                cfg["github"] = github_config(cfg["github"])
             type_keys = {"python": {"entrypoint", "port", "environment"},
                          "php": {"root", "port", "rewrites", "private_paths"},
                          "static": {"root"}, "proxy": {"upstream"}}[kind]
@@ -240,6 +260,7 @@ def load_sites() -> dict[str, dict[str, Any]]:
                     raise ValueError(f"python port must be unique and between {PYTHON_PORT_MIN} and {PYTHON_PORT_MAX}")
                 used_ports.add(port)
                 entry = safe_relative(str(cfg.get("entrypoint", "server.py")), website)
+                if "github" in cfg and not entry.is_file(): continue  # First deployment pending.
                 if not entry.is_file() or entry.suffix != ".py":
                     raise ValueError("entrypoint must be an existing .py file in website/")
             elif kind in {"php", "static"}:
@@ -247,6 +268,7 @@ def load_sites() -> dict[str, dict[str, Any]]:
                     raise ValueError("website/ directory is missing")
                 static_root = safe_relative(str(cfg.get("root", ".")), website)
                 if not static_root.is_dir():
+                    if "github" in cfg: continue  # First deployment pending.
                     raise ValueError(f"{kind} root is not a directory")
                 website = static_root
                 if kind == "php":
@@ -255,6 +277,7 @@ def load_sites() -> dict[str, dict[str, Any]]:
                         raise ValueError(f"PHP port must be unique and between {PYTHON_PORT_MIN} and {PYTHON_PORT_MAX}")
                     used_ports.add(port)
                     if not ((website / "index.php").is_file() or (website / "index.html").is_file()):
+                        if "github" in cfg: continue  # First deployment pending.
                         raise ValueError("PHP root must contain index.php or index.html")
             else:
                 parsed = urlsplit(str(cfg.get("upstream", "")))
@@ -326,6 +349,15 @@ def make_caddyfile(sites: dict[str, dict[str, Any]], *, validation: bool = False
                       "\t\t\troll_size 10MiB", "\t\t\troll_keep 7",
                       "\t\t\troll_keep_for 168h", "\t\t}"]
         lines += ["\t\tformat json", "\t}"]
+        if "github" in cfg and cfg["type"] in {"static", "php"}:
+            # Keep protected data and credential files out of the web document root.
+            protected_paths = ["/.env*", "*/.env*", "*.db*", "*.sqlite*", "*.pem", "*.key", "/.git/*"]
+            for private in ["data", "userdata", "user_data", "uploads", "storage", "backups", "logs", "secrets", *cfg["github"]["preserve"]]:
+                base = cfg.get("root", ".")
+                if base != "." and private.startswith(base + "/"): private = private[len(base)+1:]
+                if not re.fullmatch(r"[A-Za-z0-9_./-]+", private): continue
+                protected_paths.extend(["/" + private, "/" + private + "/*"])
+            lines += ["\t@github_private path " + " ".join(caddy_escape(p) for p in protected_paths), "\trespond @github_private 404"]
         if cfg["type"] == "python":
             lines += [f"\treverse_proxy 127.0.0.1:{cfg['_port']} {{",
                       "\t\ttransport http {", "\t\t\tdial_timeout 3s",
@@ -901,6 +933,60 @@ class Manager:
         self.paused: set[str] = set(read_json(SITE_CONTROL_FILE, {}).get("paused", []))
         self.offline_gap_recorded = False
         self.active_alerts: dict[str, dict[str, str]] = {}
+        self.deployments = DeploymentService(ROOT)
+        self.deployments.recover_interrupted()
+        self.deploy_requests = queue.Queue(maxsize=100)
+        self.deploy_results = queue.Queue()
+        self.deploy_pending = set()
+        self.deploy_thread = threading.Thread(target=self.deployment_worker, daemon=True, name="github-deployments")
+        self.deploy_thread.start()
+
+    def deployment_worker(self):
+        while self.running:
+            try: name, action, revision = self.deploy_requests.get(timeout=1)
+            except queue.Empty: continue
+            changed = False
+            try:
+                cfg, target, runtime_cfg = self.deployments.targets()[name]
+                if action == "check":
+                    status = self.deployments.check(name, cfg)
+                    if name != "server" and cfg["auto_update"] and status.get("status") == "available":
+                        changed = self.deployments.deploy(name, cfg, target, runtime_cfg, status["remote"])
+                elif action == "deploy":
+                    changed = self.deployments.deploy(name, cfg, target, runtime_cfg, revision)
+            except Exception as error:
+                log.warning("Deployment %s: %s", name, error)
+            finally:
+                self.deploy_results.put((name, changed))
+                self.deploy_requests.task_done()
+
+    def queue_deployment(self, name, action, revision=None):
+        if name in self.deploy_pending: return
+        try:
+            self.deploy_requests.put_nowait((name, action, revision))
+            self.deploy_pending.add(name)
+        except queue.Full: log.warning("Deployment queue is full")
+
+    def tick_deployments(self):
+        while True:
+            try: name, changed = self.deploy_results.get_nowait()
+            except queue.Empty: break
+            self.deploy_pending.discard(name)
+            if changed and name == "server":
+                self.monitoring.event("server_updated", "Server release applied; restarting manager")
+                self.running = False
+                return
+            if changed and name.startswith("site-"):
+                site = name[5:]
+                backend = self.backends.pop(site, None)
+                if backend: backend.stop()
+                self.prepared_site_trees.pop(site, None)
+                self.monitoring.event("website_updated", "GitHub revision deployed", site)
+                self.reconcile()
+        for name, (cfg, _, _) in self.deployments.targets().items():
+            state = self.deployments.status(name)
+            if time.time() - state.get("checked_at", 0) >= cfg["interval_seconds"]:
+                self.queue_deployment(name, "check")
 
     def stop(self, *_: Any) -> None:
         self.running = False
@@ -960,6 +1046,9 @@ class Manager:
                     self.monitoring.event("backend_restart", "Backend restart requested from Server Observatory", name)
                 elif action == "refresh_updates":
                     self.check_updates()
+                elif action in {"github_check", "github_deploy"}:
+                    if name in self.deployments.targets():
+                        self.queue_deployment(name, "check" if action == "github_check" else "deploy", request.get("revision"))
             finally:
                 command.unlink(missing_ok=True)
 
@@ -1206,6 +1295,7 @@ class Manager:
             }
             if cfg["type"] == "proxy":
                 entry["upstream"] = cfg["_upstream"]
+            if "github" in cfg: entry["github"] = cfg["github"]["repository"]
             entry["health"] = health
             data["websites"][name] = entry
             if cfg["type"] == "python":
@@ -1281,6 +1371,8 @@ class Manager:
             while self.running:
                 current = time.monotonic()
                 self.process_controls()
+                self.tick_deployments()
+                if not self.running: break
                 if current >= next_config:
                     self.reconcile()
                     if not self.offline_gap_recorded:
@@ -1367,7 +1459,7 @@ def install() -> None:
     log.info("Installing required Ubuntu packages")
     subprocess.run(["apt-get", "update"], check=True)
     subprocess.run(["apt-get", "install", "-y", "debian-keyring", "debian-archive-keyring",
-                    "apt-transport-https", "curl", "gnupg", "ufw", "acl", "iproute2", "iw",
+                    "apt-transport-https", "curl", "gnupg", "ufw", "acl", "iproute2", "iw", "git", "openssh-client",
                     *PHP_PACKAGES], check=True)
     # Ubuntu 26.04 currently ships an older Caddy. The generated configuration
     # uses request_body, which requires Caddy 2.10+, so install Caddy's official

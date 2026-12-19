@@ -1,0 +1,101 @@
+import io
+import json
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+from support.deployments import (apply_overlay, digest, extract_archive, github_config, is_protected,
+                                 relative_path, self_allowed, restore, DeploymentService, remote_head)
+
+
+class DeploymentTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.target = self.base / 'live'; self.target.mkdir()
+        self.stage = self.base / 'stage'; self.stage.mkdir()
+        self.backup = self.base / 'backup'
+
+    def write(self, root, name, content):
+        p = root / name; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(content); return digest(p)
+
+    def test_existing_untracked_and_protected_data(self):
+        old = self.write(self.target, 'index.html', 'old')
+        self.write(self.target, 'data/users.json', 'precious')
+        self.write(self.target, 'untracked.txt', 'local')
+        self.write(self.target, 'keep.json', 'custom')
+        new = self.write(self.stage, 'index.html', 'new')
+        protected = self.write(self.stage, 'keep.json', 'replace')
+        apply_overlay(self.target, self.stage, {'index.html': new, 'keep.json': protected}, {'index.html': old}, self.backup,
+                      protected=lambda p: is_protected(p, ['keep.json']))
+        self.assertEqual((self.target / 'index.html').read_text(), 'new')
+        self.assertEqual((self.target / 'data/users.json').read_text(), 'precious')
+        self.assertEqual((self.target / 'keep.json').read_text(), 'custom')
+        self.assertEqual((self.target / 'untracked.txt').read_text(), 'local')
+        restore(self.target, self.backup)
+        self.assertEqual((self.target / 'index.html').read_text(), 'old')
+
+    def test_local_collision_preflight_no_partial_write(self):
+        old = self.write(self.target, 'a', 'old'); self.write(self.target, 'z', 'local')
+        new = self.write(self.stage, 'a', 'new'); other = self.write(self.stage, 'z', 'remote')
+        with self.assertRaisesRegex(ValueError, 'Local file'):
+            apply_overlay(self.target, self.stage, {'a': new, 'z': other}, {'a': old}, self.backup)
+        self.assertEqual((self.target / 'a').read_text(), 'old'); self.assertFalse(self.backup.exists())
+
+    def test_remove_owned_only(self):
+        old = self.write(self.target, 'old', 'old'); self.write(self.target, 'local', 'local')
+        new = self.write(self.stage, 'new', 'new')
+        apply_overlay(self.target, self.stage, {'new': new}, {'old': old}, self.backup)
+        self.assertFalse((self.target / 'old').exists()); self.assertTrue((self.target / 'local').exists())
+
+    def test_rollback_on_validation_failure(self):
+        old = self.write(self.target, 'a', 'old'); new = self.write(self.stage, 'a', 'new'); b = self.write(self.stage, 'b', 'new')
+        def fail(): raise ValueError('bad release')
+        with self.assertRaises(ValueError):
+            apply_overlay(self.target, self.stage, {'a': new, 'b': b}, {'a': old}, self.backup, validate=fail)
+        self.assertEqual((self.target / 'a').read_text(), 'old'); self.assertFalse((self.target / 'b').exists())
+        self.assertEqual(json.loads((self.backup / 'journal.json').read_text())['status'],'rolled_back')
+
+    def test_symlink_collision(self):
+        (self.target / 'link').symlink_to(self.base)
+        new = self.write(self.stage, 'link/x', 'new')
+        with self.assertRaisesRegex(ValueError, 'Symbolic'):
+            apply_overlay(self.target, self.stage, {'link/x': new}, {}, self.backup)
+        self.assertFalse((self.base / 'x').exists())
+
+    def test_archive_rejects_traversal_and_symlink(self):
+        for name, symlink in [('../outside', False), ('link', True)]:
+            tarpath = self.base / 'archive.tar'
+            with tarfile.open(tarpath, 'w') as archive:
+                info = tarfile.TarInfo(name)
+                if symlink: info.type = tarfile.SYMTYPE; info.linkname = '/etc/passwd'; archive.addfile(info)
+                else: info.size=1; archive.addfile(info, io.BytesIO(b'x'))
+            with self.assertRaises(ValueError): extract_archive(tarpath, self.stage)
+
+    def test_archive_subfolder_and_preservation(self):
+        tarpath = self.base / 'archive.tar'
+        with tarfile.open(tarpath, 'w') as archive:
+            for name in ['site/index.html','site/data/info.json','README.md']:
+                info=tarfile.TarInfo(name); info.size=1; archive.addfile(info, io.BytesIO(b'x'))
+        files = extract_archive(tarpath, self.stage, source='site', allowed=lambda p: not is_protected(p))
+        self.assertEqual(list(files), ['index.html'])
+
+    def test_config_and_self_scope(self):
+        for bad in ['https://evil.example/x', 'a/../b', 'a/.', '-a/b']:
+            with self.assertRaises(ValueError): github_config({'repository':bad})
+        with self.assertRaises(ValueError): github_config({'repository':'a/b','preserve':['../secret']})
+        self.assertTrue(self_allowed('websites/server_dashboard/website/app.js'))
+        for path in ['config.json','websites/server_dashboard/config.json','websites/another/website/app.js','.server_runtime/state.json','support/.env']:
+            self.assertFalse(self_allowed(path))
+
+    def test_remote_revision(self):
+        cfg=github_config({'repository':'owner/project'})
+        sha='a'*40
+        with patch('support.deployments.run_git', return_value=f'{sha}\trefs/heads/main\n'.encode()):
+            self.assertEqual(remote_head(cfg), sha)
+        with patch('support.deployments.run_git', return_value=b'wrong'): 
+            with self.assertRaises(ValueError): remote_head(cfg)
+
+if __name__ == '__main__': unittest.main()

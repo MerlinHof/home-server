@@ -3,7 +3,7 @@
 
 from http.cookies import SimpleCookie
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-import hashlib, hmac, ipaddress, json, mimetypes, os, re, secrets, shutil, sys, threading, time
+import hashlib, hmac, ipaddress, json, mimetypes, os, re, secrets, shutil, socket, sys, threading, time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -14,6 +14,7 @@ from server_manager import (CONTROL_COMMAND_DIR, HISTORY_FILE, MONITORING_SNAPSH
                             SITE_CONTROL_FILE, UPDATE_INSTALL_STATE_FILE,
                             atomic_json, load_server_config, read_json)
 from support.monitoring import MonitoringStore
+from support.deployments import DeploymentService, github_config
 
 PORT, HOST = int(os.environ["SERVER_PORT"]), os.environ.get("SERVER_HOST", "0.0.0.0")
 STORE, HISTORY_CACHE, SESSIONS, LOGIN_FAILURES = MonitoringStore(
@@ -27,6 +28,9 @@ SITES_ROOT = SERVER_ROOT / "websites"
 SITE_TEMPLATES = SERVER_ROOT / "support" / "site_templates"
 PRIVILEGED_REQUEST_DIR = SERVER_ROOT / ".server_runtime" / "privileged-requests"
 UPLOADS = {}
+DEPLOYMENTS = DeploymentService(SERVER_ROOT)
+LOGIN_LOCK = threading.Lock()
+SITE_CREATE_LOCK = threading.Lock()
 MAX_TEXT_BYTES = 2_000_000
 PBKDF2_ROUNDS = 600_000
 
@@ -49,6 +53,23 @@ def create_from_template(site_type: str, destination: Path, domain: str, port: i
     if site_type in {"python", "php"}: cfg["port"] = port
     if site_type == "proxy": cfg["upstream"] = upstream
     atomic_json(config_file, cfg, 0o600)
+
+
+def next_free_port() -> int:
+    settings = load_server_config().get("python", {})
+    minimum, maximum = settings.get("port_min", 8099), settings.get("port_max", 8999)
+    used = set()
+    for config in SITES_ROOT.glob("*/config.json"):
+        try: used.add(int(read_json(config, {}).get("port", 0)))
+        except (ValueError, TypeError, OSError): continue
+    for port in range(minimum, maximum + 1):
+        if port in used: continue
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("0.0.0.0", port))
+            return port
+        except OSError: continue
+    raise ValueError("No free backend port in the configured range")
 
 
 def password_record(password: str) -> dict:
@@ -165,12 +186,39 @@ class Handler(SimpleHTTPRequestHandler):
             except ValueError: pass
         return self.client_address[0]
 
+    @property
+    def trusted_transport(self):
+        # Direct HTTP may be used on this computer only. Remote/LAN users need HTTPS.
+        try: return self.transport_secure or (self.local_proxy and ipaddress.ip_address(self.visitor_address).is_loopback)
+        except ValueError: return False
+
+    def same_origin(self):
+        if self.headers.get("Sec-Fetch-Site", "") == "cross-site": return False
+        origin = self.headers.get("Origin")
+        if not origin: return True  # Non-browser clients still require a session and CSRF token.
+        expected = ("https" if self.transport_secure else "http") + "://" + self.headers.get("Host", "")
+        return origin.lower() == expected.lower()
+
+    def end_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def do_HEAD(self):
+        if urlsplit(self.path).path not in {"/", "/index.html", "/app.js", "/style.css"}:
+            self.send_error(404); return
+        return super().do_HEAD()
+
     def session(self):
+        if not self.trusted_transport: return None, None
         cookie = SimpleCookie(self.headers.get("Cookie", "")); item = cookie.get("observatory_session")
         token = item.value if item else None
         with SESSION_LOCK:
             session = SESSIONS.get(token) if token else None
-            if session and session["expires"] < time.time():
+            if session and (session["expires"] < time.time() or session.get("secure", False) != self.transport_secure):
                 SESSIONS.pop(token, None); session = None
         return token, session
 
@@ -185,7 +233,6 @@ class Handler(SimpleHTTPRequestHandler):
     def json_response(self, status, value, cookie=None):
         body = json.dumps(value, separators=(",", ":")).encode(); self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8"); self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
         if cookie: self.send_header("Set-Cookie", cookie)
         self.end_headers(); self.wfile.write(body)
 
@@ -193,7 +240,9 @@ class Handler(SimpleHTTPRequestHandler):
         stat = path.stat(); self.send_response(200)
         self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
         self.send_header("Content-Length", str(stat.st_size))
-        if download_name: self.send_header("Content-Disposition", f'attachment; filename="{download_name.replace(chr(34), "")}"')
+        if download_name:
+            from urllib.parse import quote
+            self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(download_name, safe=""))
         self.end_headers()
         with path.open("rb") as handle: shutil.copyfileobj(handle, self.wfile)
 
@@ -201,7 +250,7 @@ class Handler(SimpleHTTPRequestHandler):
         _, session = self.session()
         if not session:
             self.json_response(401, {"error": "Authentication required"}); return None
-        if self.command in {"POST", "PUT"} and not secrets.compare_digest(self.headers.get("X-CSRF-Token", ""), session["csrf"]):
+        if self.command in {"POST", "PUT"} and (not self.same_origin() or not secrets.compare_digest(self.headers.get("X-CSRF-Token", ""), session["csrf"])):
             self.json_response(403, {"error": "Invalid security token"}); return None
         return session
 
@@ -212,7 +261,7 @@ class Handler(SimpleHTTPRequestHandler):
             _, session = self.session()
             return self.json_response(200, {"authenticated": bool(session),
                                             "csrf": session["csrf"] if session else None,
-                                            "transport_secure": self.transport_secure})
+                                            "transport_secure": self.transport_secure, "trusted_transport": self.trusted_transport})
         if parsed.path == "/api/dashboard":
             if not self.require_session(): return
             raw = parse_qs(parsed.query).get("hours", ["24"])[0]
@@ -220,6 +269,12 @@ class Handler(SimpleHTTPRequestHandler):
             except ValueError: hours = 24
             current = read_json(MONITORING_SNAPSHOT_FILE, {})
             current["update_install"] = read_json(UPDATE_INSTALL_STATE_FILE, {"status": "idle"})
+            current["deployments"] = {}
+            for name, (cfg, _, _) in DEPLOYMENTS.targets().items():
+                state = DEPLOYMENTS.status(name)
+                current["deployments"][name] = {k: state.get(k) for k in ("installed", "remote", "status", "error", "checked_at", "deployed_at", "changed_files")}
+                current["deployments"][name].update(repository=cfg["repository"], auto_update=cfg["auto_update"], preserve=cfg["preserve"], transport=cfg["transport"], source=cfg["source"])
+            current["version"] = (SERVER_ROOT / "VERSION").read_text().strip() if (SERVER_ROOT / "VERSION").is_file() else "legacy"
             return self.json_response(200, {"current": current, "history": history_for(hours)})
         if parsed.path == "/api/files":
             if not self.require_session(): return
@@ -255,13 +310,24 @@ class Handler(SimpleHTTPRequestHandler):
         if not self.private_client: return self.json_response(403, {"error": "Server Observatory is LAN-only"})
         path = urlsplit(self.path).path
         if path == "/api/login":
+            if not self.trusted_transport or not self.same_origin():
+                return self.json_response(403, {"error": "Use HTTPS or this computer's localhost to sign in securely"})
             stamp, remote = time.time(), self.visitor_address
-            recent = [item for item in LOGIN_FAILURES.get(remote, []) if stamp - item < 300]; LOGIN_FAILURES[remote] = recent
-            if len(recent) >= 5: return self.json_response(429, {"error": "Too many attempts; wait five minutes"})
+            with LOGIN_LOCK:
+                for address in list(LOGIN_FAILURES):
+                    if not LOGIN_FAILURES[address] or stamp - LOGIN_FAILURES[address][-1] >= 300: LOGIN_FAILURES.pop(address, None)
+                if len(LOGIN_FAILURES) >= 4096 and remote not in LOGIN_FAILURES: return self.json_response(429, {"error": "Login rate limit reached"})
+                recent = [item for item in LOGIN_FAILURES.get(remote, []) if stamp - item < 300]
+                if len(recent) >= 5: return self.json_response(429, {"error": "Too many attempts; wait five minutes"})
+                recent.append(stamp); LOGIN_FAILURES[remote] = recent
             if not authenticate(str(self.read_body().get("password", ""))):
-                recent.append(stamp); time.sleep(1); return self.json_response(401, {"error": "Incorrect Observatory password"})
-            LOGIN_FAILURES.pop(remote, None); token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
-            with SESSION_LOCK: SESSIONS[token] = {"csrf": csrf, "expires": stamp + SESSION_SECONDS}
+                time.sleep(1); return self.json_response(401, {"error": "Incorrect Observatory password"})
+            with LOGIN_LOCK: LOGIN_FAILURES.pop(remote, None)
+            token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
+            with SESSION_LOCK:
+                for old_token in list(SESSIONS):
+                    if SESSIONS[old_token]["expires"] < stamp: SESSIONS.pop(old_token, None)
+                SESSIONS[token] = {"csrf": csrf, "expires": stamp + SESSION_SECONDS, "secure": self.transport_secure}
             cookie = f"observatory_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}"
             if self.transport_secure: cookie += "; Secure"
             return self.json_response(200, {"authenticated": True, "csrf": csrf}, cookie)
@@ -286,11 +352,22 @@ class Handler(SimpleHTTPRequestHandler):
                 for old_token in list(SESSIONS):
                     if old_token != token: SESSIONS.pop(old_token, None)
             return self.json_response(200, {"ok": True})
-        protected = {"/api/site-control", "/api/site-delete", "/api/service-control", "/api/server-control", "/api/install-updates",
-                     "/api/file-save", "/api/file-delete", "/api/file-rename", "/api/upload-authorize", "/api/folder-create",
-                     "/api/site-create", "/api/server-config"}
-        if path in protected and not authenticate(str(body.get("password", ""))):
-            return self.json_response(403, {"error": "Observatory password confirmation failed"})
+        # Authenticated session + same-origin CSRF token authorise operations.
+        # Password re-entry is reserved for changing the password itself.
+        if path == "/api/deployment":
+            name, action, revision = body.get("target"), body.get("action"), body.get("revision")
+            if not isinstance(name, str) or name not in DEPLOYMENTS.targets() or action not in {"check", "deploy"}:
+                return self.json_response(400, {"error": "Invalid deployment target or action"})
+            state = DEPLOYMENTS.status(name)
+            if state.get("status") == "deploying": return self.json_response(409, {"error": "Deployment already in progress"})
+            if action == "deploy" and (not isinstance(revision, str) or state.get("remote") != revision or state.get("installed") == revision):
+                return self.json_response(400, {"error": "Check for a new revision first"})
+            atomic_json(CONTROL_COMMAND_DIR / f"{time.time_ns()}-deployment.json", {"site": name, "action": "github_" + action, "revision": revision}, 0o600)
+            return self.json_response(202, {"ok": True})
+        if path in {"/api/site-delete", "/api/file-save", "/api/file-delete", "/api/file-rename", "/api/upload-authorize", "/api/folder-create"}:
+            site = str(body.get("site", ""))
+            if re.fullmatch(r"[a-z0-9_-]{1,64}", site) and DEPLOYMENTS.status("site-" + site).get("status") == "deploying":
+                return self.json_response(409, {"error": "Wait until the deployment finishes"})
         if path == "/api/site-control":
             name, action = body.get("site"), body.get("action")
             websites = read_json(MONITORING_SNAPSHOT_FILE, {}).get("websites", {})
@@ -315,7 +392,7 @@ class Handler(SimpleHTTPRequestHandler):
                 name = str(body.get("site", "")); root = site_root(name)
                 websites = read_json(MONITORING_SNAPSHOT_FILE, {}).get("websites", {})
                 site = websites.get(name, {})
-                if not site or name == "server_dashboard": raise ValueError("This website cannot be removed here")
+                if (not site and "site-" + name not in DEPLOYMENTS.targets()) or name == "server_dashboard": raise ValueError("This website cannot be removed here")
                 if str(body.get("confirmation", "")) != name: raise ValueError("The typed website name does not match")
                 quarantine = SERVER_ROOT / ".server_runtime" / "deleted-websites"
                 quarantine.mkdir(parents=True, exist_ok=True)
@@ -404,28 +481,47 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.json_response(200, {"ok": True, "path": str(destination.relative_to(site_root(site)))})
             except (ValueError, OSError) as error: return self.json_response(400, {"error": str(error)})
         if path == "/api/site-create":
-            try:
-                name, domain, site_type = str(body.get("name", "")), str(body.get("domain", "")), str(body.get("type", "static"))
-                if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,63}", name): raise ValueError("Use 2–64 lowercase letters, numbers, underscores or hyphens")
-                if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", domain): raise ValueError("Enter a valid domain")
-                if site_type not in {"static", "python", "php", "proxy"}: raise ValueError("Invalid website type")
-                destination = SITES_ROOT / name
-                if destination.exists(): raise ValueError("That website folder already exists")
-                port = None; upstream = None
-                if site_type == "proxy":
-                    upstream = str(body.get("upstream", ""))
-                    if not re.fullmatch(r"https?://[^\s]+", upstream): raise ValueError("Enter a valid HTTP(S) upstream")
-                else:
-                    if site_type in {"python", "php"}:
-                        port = int(body.get("port", 0))
-                        if not 8099 <= port <= 8999: raise ValueError("Choose a port from 8099 to 8999")
-                        for existing in SITES_ROOT.glob("*/config.json"):
-                            if read_json(existing, {}).get("port") == port: raise ValueError("That LAN port is already used")
-                create_from_template(site_type, destination, domain, port, upstream)
-                return self.json_response(201, {"ok": True, "site": name})
-            except (ValueError, OSError) as error:
-                if 'destination' in locals() and destination.exists() and not (destination / "config.json").exists(): shutil.rmtree(destination, ignore_errors=True)
-                return self.json_response(400, {"error": str(error)})
+            with SITE_CREATE_LOCK:
+                try:
+                    name, domain, site_type = str(body.get("name", "")), str(body.get("domain", "")), str(body.get("type", "static"))
+                    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,63}", name): raise ValueError("Use 2–64 lowercase letters, numbers, underscores or hyphens")
+                    if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", domain): raise ValueError("Enter a valid domain")
+                    github = None
+                    if site_type == "github":
+                        if name == "server_dashboard": raise ValueError("Reserved website name")
+                        github = github_config(body.get("github", {}))
+                        site_type = str(body.get("runtime", "static"))
+                        if site_type not in {"static", "python", "php"}: raise ValueError("Invalid GitHub runtime")
+                    if site_type not in {"static", "python", "php", "proxy"}: raise ValueError("Invalid website type")
+                    destination = SITES_ROOT / name
+                    if destination.exists(): raise ValueError("That website folder already exists")
+                    port = None; upstream = None
+                    if site_type == "proxy":
+                        upstream = str(body.get("upstream", ""))
+                        if not re.fullmatch(r"https?://[^\s]+", upstream): raise ValueError("Enter a valid HTTP(S) upstream")
+                    else:
+                        if site_type in {"python", "php"}:
+                            port = next_free_port()
+                    temporary = SITES_ROOT / (".create-" + secrets.token_hex(8))
+                    try:
+                        create_from_template(site_type, temporary, domain, port, upstream)
+                        if github:
+                            if (temporary / "website").exists(): shutil.rmtree(temporary / "website")
+                            (temporary / "website").mkdir()
+                            config_file = temporary / "config.json"
+                            cfg = read_json(config_file, {}); cfg["github"] = github
+                            if site_type == "python": cfg["entrypoint"] = str(body.get("entrypoint", "server.py"))
+                            if site_type in {"static", "php"}: cfg["root"] = str(body.get("root", "."))
+                            from support.deployments import relative_path
+                            if site_type == "python": relative_path(cfg["entrypoint"])
+                            elif cfg["root"] != ".": relative_path(cfg["root"])
+                            atomic_json(config_file, cfg, 0o600)
+                        os.rename(temporary, destination)
+                    finally:
+                        if temporary.exists(): shutil.rmtree(temporary, ignore_errors=True)
+                    return self.json_response(201, {"ok": True, "site": name, "port": port})
+                except (ValueError, OSError) as error:
+                    return self.json_response(400, {"error": str(error)})
         return self.json_response(404, {"error": "Unknown control"})
 
     def do_PUT(self):
@@ -437,6 +533,8 @@ class Handler(SimpleHTTPRequestHandler):
         record = UPLOADS.get(upload_token)
         if not record or record["expires"] < time.time() or record["session"] != session_token:
             return self.json_response(403, {"error": "Upload authorization expired"})
+        if DEPLOYMENTS.status("site-" + record["site"]).get("status") == "deploying":
+            return self.json_response(409, {"error": "Wait until the deployment finishes"})
         try:
             relative = query.get("path", [""])[0].replace("\\", "/").lstrip("/")
             target_relative = "/".join(part for part in (record["base"], relative) if part)
@@ -453,18 +551,12 @@ class Handler(SimpleHTTPRequestHandler):
                     block = self.rfile.read(min(1024 * 1024, remaining))
                     if not block: raise OSError("Upload ended before the complete file arrived")
                     handle.write(block); remaining -= len(block)
-            os.replace(temporary, target)
+            os.link(temporary, target)
+            temporary.unlink()
             return self.json_response(201, {"ok": True, "path": target_relative})
         except (ValueError, OSError) as error:
             if 'temporary' in locals(): temporary.unlink(missing_ok=True)
             return self.json_response(400, {"error": str(error)})
-
-    def end_headers(self):
-        self.send_header("Cache-Control", "no-store, max-age=0"); self.send_header("Pragma", "no-cache")
-        self.send_header("X-Content-Type-Options", "nosniff"); self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'")
-        super().end_headers()
 
     def log_message(self, *_): return
 
