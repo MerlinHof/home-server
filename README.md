@@ -4,7 +4,30 @@
 
 Observatory brings deployment, routing, uptime, traffic, machine telemetry, file management and Ubuntu maintenance into one authenticated interface. It runs on ordinary Ubuntu hardware with a Python supervisor, Caddy and optional PHP-FPM. No Docker, Node.js runtime, external database or hosted monitoring service is required.
 
-> Personal project · `MerlinHof/home-server` · main · release 2.1.3
+**2.1.3** · Ubuntu · Python standard library · Caddy · Optional PHP applications
+
+> Source code belongs on GitHub. Application secrets, account data, uploads and databases belong on your server.
+
+[Getting started](#getting-started) · [Host an application](#website-management) · [GitHub deployments](#github-managed-example) · [Automatic server updates](#observatory-self-updates) · [Security](#security-model) · [Recovery](#operations--recovery)
+
+## From commit to production
+
+```mermaid
+flowchart LR
+    A["Push to GitHub main"] --> B["Observatory checks revision"]
+    B --> C{"New revision?"}
+    C -->|No| D["Nothing changes"]
+    C -->|Yes| E{"Update policy"}
+    E -->|Manual| F["Approve in dashboard"]
+    E -->|Automatic| G["Fetch changed Git blobs"]
+    F --> G
+    G --> H["Validate and back up changed files"]
+    H --> I["Apply managed code only"]
+    I --> J["Restart Python backend if applicable"]
+    K["Local user data and config"] -. preserved .-> I
+```
+
+A GitHub website checks every five minutes by default. Observatory itself checks every fifteen minutes. Both support immediate checks and manual or automatic approval. No webhook, GitHub token or inbound deployment endpoint is required for public repositories.
 
 ---
 
@@ -13,18 +36,23 @@ Observatory brings deployment, routing, uptime, traffic, machine telemetry, file
 | Area | Capability |
 |---|---|
 | Overview | Live health, CPU, memory, uptime, public-site reachability and event timeline |
-| Server | Hardware, disks, battery, network, processes, Ubuntu package updates |
+| Server | Hardware, disks, battery, processes, Ubuntu package updates and global configuration |
 | Websites | Static, Python, PHP, reverse-proxy and GitHub-managed sites; files, process controls and recoverable site removal |
 | Availability | Historical HTTPS checks, outage timeline and individual site availability |
 | Visitors | Page loads, privacy-preserving visitor counts, response codes, transferred bytes and HTTP errors |
+| Network | Interface traffic, throughput, Wi-Fi and cumulative machine network statistics |
 | GitHub updates | Check and update each GitHub website directly in Websites; manage Observatory releases in Settings |
 | Security | Single password login, eight-hour session, CSRF protection, secure HTTPS cookie, logout, login throttling and explicit destructive-action confirmation |
 
 ## Getting started
 
-### Existing server: upgrade without losing websites
+### Already running Observatory?
 
-Use a separate checkout of this repository, **not** a clone over your current installation:
+Open **Settings → Observatory updates → Check now**. If manual approval is enabled, choose **Update server**; in automatic mode, an available revision installs without another click. This is the normal upgrade path—no terminal involved.
+
+### Existing server: bootstrap or recover without losing websites
+
+For installations that do not yet support self-updates, or if the dashboard is unavailable, use a separate checkout of this repository, **not** a clone over your current installation:
 
 ```bash
 git clone https://github.com/MerlinHof/home-server.git ~/Desktop/Observatory-release
@@ -45,6 +73,7 @@ Requirements: Ubuntu 26.04, Python 3, Git, an ordinary desktop user, and the abi
 git clone https://github.com/MerlinHof/home-server.git ~/Desktop/Server
 cd ~/Desktop/Server
 # Review config.json and websites/server_dashboard/config.json first.
+# For local-only setup: set dashboard domain to localhost and public to false.
 python3 server_manager.py check
 sudo python3 server_manager.py install
 ```
@@ -56,6 +85,35 @@ sudo ufw status verbose
 # Only after reviewing the rules and preserving remote access:
 sudo ufw enable
 ```
+
+### First login: create your own administrator password
+
+A fresh installation intentionally has no default password. Set one locally as the normal account that owns the server, not with sudo:
+
+```bash
+cd ~/Desktop/Server
+SERVER_PORT=8099 python3 - <<'PYTHON'
+import getpass
+import runpy
+from pathlib import Path
+
+auth = Path(".server_runtime/observatory-auth.json")
+if auth.exists():
+    raise SystemExit("Password already configured. Change it in Settings.")
+password = getpass.getpass("New control-room password: ")
+if password != getpass.getpass("Confirm password: "):
+    raise SystemExit("Passwords do not match.")
+auth.parent.mkdir(mode=0o700, exist_ok=True)
+(auth.parent / "logs").mkdir(mode=0o700, exist_ok=True)
+dashboard = runpy.run_path("websites/server_dashboard/website/server.py")
+dashboard["set_password"](password)
+print("Administrator password initialized.")
+PYTHON
+```
+
+Use a unique password of at least 10 characters (a long random password is recommended). The prompt does not echo it or place it in shell history. Only the salted hash is written to the runtime directory.
+
+Open [http://localhost:8099](http://localhost:8099) on the host (substitute your configured port if different). To reach the control room from another device, use your own HTTPS hostname via Caddy, or a VPN with a suitable HTTPS endpoint. Do not reuse the example owner's domain.
 
 ## Architecture
 
@@ -111,6 +169,10 @@ Create a website in **Websites → New website**. New sites are not published on
 
 All sites use `websites/<name>/config.json` and a `website/` subfolder. The manager discovers configuration changes periodically; a local configuration is never replaced by GitHub.
 
+**Working with an existing application:** select **Open files** on its website row to edit text files, upload files, create folders, rename items or inspect its configuration. Removing a website moves the complete site folder into a recovery quarantine; deleting an individual file is permanent. Do not confuse these two operations.
+
+A site with `public: false` has no public Caddy hostname. Python and PHP applications retain their local backend ports; static and reverse-proxy sites need public routing configured to be served through that hostname. Keep backend ports off the public internet.
+
 ### Static example
 
 ```json
@@ -142,6 +204,36 @@ All sites use `websites/<name>/config.json` and a `website/` subfolder. The mana
 
 In the entry point, bind to the supplied host and port rather than hard-coding a port. Use the dashboard's New website workflow to choose a free port; the example is illustrative. For Python dependencies, install them deliberately on the host in an appropriate environment; the update engine does not execute build/install hooks.
 
+### PHP example
+
+```json
+{
+  "public": false,
+  "type": "php",
+  "domain": "notes.example.com",
+  "port": 8101,
+  "root": ".",
+  "health_path": "/",
+  "private_paths": ["/userdata/*", "/keys/*"]
+}
+```
+
+Use the application's public document root when available (for example `"root": "public"`). Do not place secrets in publicly accessible directories. `private_paths` adds HTTP path blocks for PHP sites; it is separate from GitHub deployment preservation. By default Caddy also blocks several common sensitive paths. Confirm that your application's intended API access still works.
+
+### Reverse-proxy example
+
+```json
+{
+  "public": false,
+  "type": "proxy",
+  "domain": "service.example.com",
+  "upstream": "http://192.168.1.50:8123",
+  "health_path": "/"
+}
+```
+
+A proxy forwards requests to an existing trusted HTTP or HTTPS service; it does not install or supervise that service. Configure the upstream's own authentication and only publish it deliberately.
+
 ### GitHub-managed example
 
 You can configure a GitHub deployment at creation time or add a `github` block to an existing website's config. The underlying `type` remains `static`, `python`, or `php` for compatibility with Caddy and monitoring.
@@ -155,9 +247,8 @@ You can configure a GitHub deployment at creation time or add a `github` block t
   "entrypoint": "server.py",
   "environment": {},
   "github": {
-    "repository": "MerlinHof/my-project",
-    "transport": "ssh",
-    "identity": "my-project-deploy",
+    "repository": "your-account/my-project",
+    "transport": "https",
     "source": ".",
     "auto_update": false,
     "interval_seconds": 300,
@@ -181,8 +272,8 @@ Once created, the website row in **Websites** shows its GitHub repository, revis
 ### Why deployment won't overwrite your data
 
 1. Fetch only `main` from GitHub into an isolated temporary directory using Git without shell interpolation or repository hooks.
-2. Validate the commit, paths, archive limits, runtime entry point and Python syntax where applicable. Symlinks and submodules are unsupported.
-3. Exclude protected paths and common data/credential files, including `.env`, databases, `data/`, `userdata/`, `uploads/`, `storage/`, `backups/` and `secrets/`.
+2. Validate the commit, paths, managed-file limits, runtime entry point and Python syntax where applicable. Symlinks and submodules are unsupported.
+3. Exclude protected paths and common data/credential files, including `.env`, database extensions, `.pem` and `.key` files, `data/`, `userdata/`, `uploads/`, `storage/`, `backups/`, `logs/` and `secrets/`. Explicitly preserve application-specific names such as `keys/`, custom attachment folders and locally maintained JSON files.
 4. Abort if any untracked file or locally modified tracked file would be overwritten. Move the file or explicitly list it in `preserve` to resolve the conflict.
 5. Back up every file that would change, then apply replacements individually. Remove only unchanged files owned by the previous deployed revision and absent from the new one. Never recursively delete the website directory.
 6. Roll back changes if file replacement or validation fails. Restart the affected Python backend after a successful deployment.
@@ -190,6 +281,34 @@ Once created, the website row in **Websites** shows its GitHub repository, revis
 Backups live under `.server_runtime/deployments/backups/`. They may contain old application code, so keep them private and monitor disk usage. The updater does not perform database migrations, execute arbitrary build scripts or roll back application-level database changes. Test an application and back up data before enabling automatic deployment, especially for dynamic runtimes. File application is journaled with atomic individual replacements, not a zero-downtime multi-file atomic release; a brief mixed-version window is possible for static/PHP assets.
 
 For an existing site, matching existing files may be adopted, but a first deployment never overwrites different unmanaged files. Add all application-specific mutable paths to `preserve` **before** the first deploy. Relative paths refer to the deployed folder, not the original repository when `source` selects a subfolder.
+
+### Connect an existing site to GitHub safely
+
+No special site-specific migration feature is required. Existing website configuration is the source of truth.
+
+1. Back up the entire site, including the database (use its database-native backup mechanism), uploads, keys and configuration.
+2. Locate its correct repository and confirm the runtime, entry point or public root.
+3. In **Websites → Open files → config.json**, add the `github` object from the example. Begin with `auto_update: false`, and list every application-specific mutable path in `preserve`.
+4. Select **Check GitHub**, then **Deploy**. Identical local files are adopted. If a collision is reported, compare the local and repository versions, back up the local code, and intentionally resolve the conflict. Do not remove any user-data paths. If changing a runtime entry point, coordinate the change with the initial release.
+5. Check the revision, uptime and actual app functionality (including sign-in, existing records and uploads). Only then enable **Auto** if desired.
+
+### Deployment limits and behavior
+
+| Rule | Behavior |
+|---|---|
+| Branch | `main` only; must match the exact checked commit |
+| Managed file count | Up to 20,000 |
+| Managed size | Up to 500 MiB across the staged managed files; preserved paths do not count |
+| Network transfer | Blob-filtered shallow clone, then fetch only Git blobs not already identical locally (when the remote supports partial clone) |
+| Filesystem writes | Only changed managed files; unchanged local files are not overwritten |
+| Protected data | Standard protections plus `preserve` paths; these paths do not receive GitHub updates |
+| Builds and database migrations | Not run by Observatory; prepare deployable application code and dependencies separately |
+| Restart | Python backends restart after successful deployment; server releases restart the supervisor |
+| Failure | Conflicts, invalid paths or a failed fetch stop deployment; file-application errors trigger code rollback |
+
+Large repositories can keep original media or other intentionally local immutable archives outside the managed scope. Be aware that excluded files will not receive future updates. Source code and user-data backups remain separate responsibilities.
+
+**Preservation is not a security boundary:** keeping a file out of GitHub deployments does not prevent an application or HTTP server from reading or exposing it. Use private data paths, appropriate permissions, authentication and encrypted off-host backups.
 
 ### Private GitHub repositories
 
@@ -214,13 +333,15 @@ GitHub's SSH test can report successful authentication while denying interactive
 
 The Observatory release card in **Settings** checks the fixed public `MerlinHof/home-server` repository's `main` branch on a 15-minute interval. By default, the server release is **not installed automatically**. Select **Check now**, then **Update server** to approve an exact commit. To make pushing to `main` sufficient for future server updates, enable **Automatic server updates** in Settings (or set `server_updates.auto_update` in the local global configuration). Use this only for your own trusted, tested branch; a bad release can interrupt the control room. The manager validates the release and its current routing configuration, backs up changed platform files, applies only server source paths, and exits so systemd restarts it. No arbitrary repository can replace the server itself. Hosted sites and local config remain in place.
 
-Private repositories do not have to become public: GitHub SSH deploy keys allow unattended read-only fetches. If the owner intentionally publishes the repository, the updater can instead use HTTPS without a key. Configure it under Server → Global configuration:
+Private repositories do not have to become public: GitHub SSH deploy keys allow unattended read-only fetches. If the owner intentionally publishes the repository, the updater can instead use HTTPS without a key. Merge this object into your existing global configuration under **Server → Global configuration → Edit config.json** (do not replace unrelated settings):
 
 ```json
-"server_updates": {
-  "transport": "https",
-  "auto_update": false,
-  "interval_seconds": 900
+{
+  "server_updates": {
+    "transport": "https",
+    "auto_update": false,
+    "interval_seconds": 900
+  }
 }
 ```
 
@@ -292,7 +413,11 @@ sudo systemctl restart server-manager    # Restart platform and Python apps
 |---|---|
 | Dashboard unreachable | `systemctl status server-manager`, backend logs, port 8099, Caddy and TLS |
 | GitHub check fails | Repository `owner/name`, `main`, HTTPS/SSH mode, key, known_hosts, internet |
-| Deployment conflict | Local or modified file; preserve it or intentionally relocate it before retrying |
+| Deployment conflict | Local or modified file; compare versions, back up and intentionally reconcile before retrying |
+| Repository is too large | Choose the actual application subdirectory, audit protected paths and keep oversized local archives outside the managed scope |
+| New revision did not deploy | Confirm the policy is Auto or click Update, check the last check time and inspect the row’s error |
+| Login after a restart | Sessions are held in memory; sign in again after Observatory restarts |
+| Fresh installation cannot log in | Initialize the password locally using the first-login instructions; there is no default password |
 | Python crashes after deploy | Backend log, entry point, dependencies, health endpoint; restore code backup if needed |
 | Site works on LAN but not externally | DNS, public IP, router port forwarding, CGNAT, Caddy logs |
 | No PHP delivery | PHP-FPM status, document root, filesystem ACLs and logs |
@@ -314,4 +439,4 @@ python3 server_manager.py check
 node --check websites/server_dashboard/website/app.js
 ```
 
-Test deployment and session changes against disposable website directories and a staging host before relying on them for production. The included tests exercise archive traversal, symlinks, file ownership, protected data, collision preflight, commit parsing and rollback. Network access, a configured GitHub key and systemd service permissions are needed for live integration testing.
+Test deployment and session changes against disposable website directories and a staging host before relying on them for production. The included tests exercise archive traversal, symlinks, file ownership, protected data, collision preflight, commit parsing and rollback. The tests also exercise a real file-protocol partial clone and confirm that protected and unchanged blobs are not downloaded. Live GitHub integration requires network access and systemd permissions; a deploy key is required only for SSH/private repositories.
