@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Server Control</title>
+  <link rel="stylesheet" href="/style.css?v=20261024">
+</head>
+<body>
+<div class="shell">
+  <main>
+    <header class="topbar">
+      <div><div class="eyebrow">Private server control room</div><h1>Server <em>Control.</em></h1><p id="updated">Loading current state…</p></div>
+      <div class="top-actions"><label class="range-control"><select id="range" aria-label="History range"><option value="24">Last 24 hours</option><option value="168">Last 7 days</option><option value="720">Last 30 days</option><option value="8760">Last year</option><option value="0">All recorded time</option></select></label></div>
+    </header>
+    <div id="global-health"></div>
+    <nav class="tab-bar" aria-label="Server Control sections"><button class="active" data-tab="overview" onclick="activateTab('overview')"><svg viewBox="0 0 24 24"><path d="M4 13h7V4H4zm9 7h7v-9h-7zM4 20h7v-5H4zm9-11h7V4h-7z"/></svg><span>Overview</span></button><button data-tab="server" onclick="activateTab('server')"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="6" rx="2"/><rect x="4" y="14" width="16" height="6" rx="2"/><path d="M8 7h.01M8 17h.01M12 7h5M12 17h5"/></svg><span>Server</span></button><button data-tab="websites" onclick="activateTab('websites')"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 4 6 4 9s-1 6-4 9c-3-3-4-6-4-9s1-6 4-9"/></svg><span>Websites</span></button><button data-tab="services" onclick="activateTab('services')"><svg viewBox="0 0 24 24"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg><span>Availability</span></button><button data-tab="traffic" onclick="activateTab('traffic')"><svg viewBox="0 0 24 24"><path d="M4 20V10m6 10V4m6 16v-7m4 7H2"/></svg><span>Visitors</span></button><button data-tab="network" onclick="activateTab('network')"><svg viewBox="0 0 24 24"><path d="M4 9a12 12 0 0 1 16 0M7 13a8 8 0 0 1 10 0m-7 4a3 3 0 0 1 4 0"/><circle cx="12" cy="20" r="1"/></svg><span>Network</span></button><button data-tab="settings" onclick="activateTab('settings')"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19 13.5v-3l-2-.7-.7-1.7.9-1.9-2.1-2.1-1.9.9-1.7-.7L10.5 2h-3l-.7 2-1.7.7-1.9-.9-2.1 2.1.9 1.9-.7 1.7-2 .7v3l2 .7.7 1.7-.9 1.9 2.1 2.1 1.9-.9 1.7.7.7 2h3l.7-2 1.7-.7 1.9.9 2.1-2.1-.9-1.9.7-1.7z" transform="translate(2.25 0) scale(.8)"/></svg><span>Settings</span></button></nav>
+
+    <section id="overview" class="dashboard-section">
+      <div id="alerts" aria-live="polite"></div>
+      <div class="section-title"><div><span>Overview</span><h2>At a glance</h2></div><p>The few numbers that describe the whole server right now.</p></div>
+      <div id="overview-kpis" class="kpi-grid"></div>
+      <div id="overview-meta" class="overview-strip"></div>
+      <article class="panel events-panel"><div class="panel-head"><div><span class="panel-kicker">Activity log</span><h3>Events</h3></div><span id="event-count" class="panel-note">Loading events…</span></div><div id="events" class="timeline"></div></article>
+    </section>
+
+    <section id="server" class="dashboard-section" hidden><div class="section-title"><div><span>Server</span><h2>Machine & services</h2></div><p>Processes, resources, hardware, configuration and maintenance for the host machine.</p></div><div id="server-overview" class="summary-grid"></div><div id="server-panels"></div></section>
+
+    <section id="websites" class="dashboard-section">
+      <div class="section-title"><div><span>Websites</span><h2>Sites & applications</h2></div><p>Manage every public and private website, its process and its files.</p></div>
+      <div id="website-summary" class="summary-grid"></div>
+      <div class="service-group"><div class="group-title"><div><span>Managed websites</span><small>Public and private applications</small></div><button id="create-site" class="quiet-button compact-button" type="button">＋ New website</button></div><div id="website-service-list" class="service-list"></div></div>
+    </section>
+
+    <section id="services" class="dashboard-section">
+      <div class="section-title"><div><span>Availability</span><h2>Public reachability</h2></div><p>External HTTPS availability, downtime duration and diagnosed outage history.</p></div>
+      <div id="service-summary" class="summary-grid"></div>
+      <article class="panel chart-panel">
+        <div class="panel-head"><div><span class="panel-kicker">Selected range</span><h3>Public service availability</h3></div><div class="availability-tools"><label><span>Website</span><select id="availability-filter" aria-label="Filter availability by website"><option value="all">All websites & outages</option></select></label><div class="legend"><span style="--series:#22b783">Public delivery</span></div></div></div>
+        <div class="chart"><canvas id="uptime-chart"></canvas><div class="chart-empty" id="uptime-empty">Collecting uptime history…</div></div>
+      </article>
+      <article class="panel outage-panel"><div class="panel-head"><div><span class="panel-kicker">Selected range</span><h3>Outage timeline</h3></div><span class="panel-note">Numbers match the labels in the graph</span></div><div id="outage-list" class="outage-list"></div><div id="empty-outages" class="empty-state">No downtime recorded in this range.</div></article>
+      <div class="service-group"><div class="group-title"><span>Core services</span><small>Routing, PHP execution and supervision</small></div><div id="system-service-list" class="service-list"></div></div>
+    </section>
+
+    <section id="traffic" class="dashboard-section">
+      <div class="section-title"><div><span>Visitors</span><h2>Visitors & delivery</h2></div><p>Page loads, people, HTTP volume and bytes served by your websites.</p></div>
+      <div id="traffic-summary" class="summary-grid"></div>
+      <article class="panel chart-panel">
+        <div class="panel-head"><div><span class="panel-kicker">Selected range</span><h3>HTTP request outcomes</h3></div><div class="legend"><span style="--series:#4d8dff">Successful</span><span style="--series:#f2a33a">Failed</span></div></div>
+        <div class="chart"><canvas id="requests-chart"></canvas><div class="chart-empty" id="requests-empty">No request history in this range.</div></div>
+      </article>
+      <div id="site-list" class="site-grid"></div>
+      <article class="panel error-panel"><div class="panel-head"><div><span class="panel-kicker">Delivery problems</span><h3>HTTP errors</h3><span class="panel-note" id="error-summary"></span></div><div class="filters"><input id="error-search" type="search" placeholder="Filter path or website…" aria-label="Filter HTTP errors"><select id="error-status" aria-label="Filter status"><option value="">All statuses</option><option value="4">4xx</option><option value="5">5xx</option></select></div></div><div class="table-wrap"><table><thead><tr><th>Time</th><th>Website</th><th>Status</th><th>Method</th><th>Path</th></tr></thead><tbody id="http-errors"></tbody></table><div id="empty-errors" class="empty-state">No matching errors.</div></div></article>
+    </section>
+
+    <section id="network" class="dashboard-section">
+      <div class="section-title"><div><span>Network</span><h2>Connectivity & throughput</h2></div><p>Live speed, cumulative machine traffic, Wi-Fi and interfaces in one place.</p></div>
+      <div id="network-summary" class="summary-grid"></div>
+      <article class="panel chart-panel">
+        <div class="panel-head"><div><span class="panel-kicker">Selected range</span><h3>Network throughput</h3></div><div class="legend"><span style="--series:#4d8dff">Download</span><span style="--series:#22b783">Upload</span></div></div>
+        <div class="chart"><canvas id="network-chart"></canvas><div class="chart-empty" id="network-empty">Collecting network history…</div></div>
+      </article>
+      <div class="two-column"><article class="panel"><div class="panel-head"><h3>Connection details</h3></div><div id="network-details" class="detail-list"></div></article><article class="panel"><div class="panel-head"><h3>Network interfaces</h3></div><div id="interfaces" class="interface-list"></div></article></div>
+    </section>
+
+    <section id="system" class="dashboard-section">
+      <div class="section-title"><div><span>System</span><h2>Resources, hardware & software</h2></div><p>Utilisation, temperature, machine details and Ubuntu maintenance.</p></div>
+      <div id="system-current" class="metric-grid"></div>
+      <article class="panel chart-panel">
+        <div class="panel-head"><div><span class="panel-kicker">Selected range</span><h3>System utilisation</h3></div><div class="legend"><span style="--series:#22b783">CPU</span><span style="--series:#4d8dff">Memory</span><span style="--series:#f2a33a">Disk</span><span style="--series:#8b6cf6">Battery</span></div></div>
+        <div class="chart"><canvas id="system-chart"></canvas><div class="chart-empty" id="system-empty">Collecting system history…</div></div>
+      </article>
+      <div class="two-column"><article class="panel chart-panel compact temperature-panel"><div class="panel-head"><div><h3>Temperature</h3><span id="temperature-summary" class="panel-note"></span></div><div class="temperature-now"><span>Right now</span><strong id="temperature-current">—</strong></div></div><div class="chart"><canvas id="temperature-chart"></canvas><div class="chart-empty" id="temperature-empty">No sensor history.</div></div></article><article class="panel"><div class="panel-head"><h3>Battery & power</h3></div><div id="power-details" class="detail-list"></div></article></div>
+      <article class="panel"><div class="panel-head"><h3>Machine details</h3></div><div id="hardware-details" class="detail-grid"></div></article>
+      <article class="panel"><div class="panel-head"><div><span class="panel-kicker">Server settings</span><h3>Global configuration</h3></div><button id="edit-server-config" class="quiet-button" type="button">Edit config.json</button></div><p class="panel-note">Monitoring, upload and Dynamic DNS settings for the whole server.</p></article>
+      <article class="panel updates-panel"><div class="panel-head"><div><span class="panel-kicker">Ubuntu maintenance</span><h3>Software updates</h3></div><div class="inline-actions"><button class="control-button" data-server-action="refresh_updates" type="button">↻ Check now</button><button class="install-updates primary-button" type="button">↓ Install updates</button></div></div><div id="update-hint" class="update-status checking"><span class="update-symbol">↻</span><div><b>Checking for system updates…</b><small>This read-only check runs once per day.</small></div></div><div id="update-install-result"></div><div id="update-packages" class="update-packages"></div></article>
+    </section>
+
+    <section id="settings" class="dashboard-section" hidden><div class="section-title"><div><span>Settings</span><h2>Control preferences</h2></div><p>Security and local interface preferences.</p></div><article class="panel"><div class="panel-head"><div><span class="panel-kicker">Security</span><h3>Control-room password</h3></div><button id="change-password" class="primary-button" type="button">Change password</button></div><p class="panel-note">This password protects Server Control and every state-changing command. It is separate from Ubuntu.</p></article><article class="panel"><div class="panel-head"><div><span class="panel-kicker">Interface</span><h3>Appearance</h3></div><span class="state running">Automatic</span></div><p class="panel-note">Light and dark mode follow this device’s operating-system preference.</p></article></section>
+  </main>
+</div>
+<div id="chart-tooltip" role="tooltip"></div>
+<div id="login-screen" class="login-screen"><form id="login-form" class="login-card"><div class="login-mark">S</div><span class="panel-kicker">Protected control room</span><h2>Unlock Server Control</h2><p>Use your separate control-room password. It is stored only as a strongly salted hash on this server.</p><label><span>Control-room password</span><input id="login-password" type="password" autocomplete="current-password" required></label><button class="primary-button" type="submit">Unlock Server Control</button><small class="transport-warning">Use HTTPS for remote access. Direct HTTP access on port 8099 is for trusted LAN connections only.</small><div id="login-error" role="alert"></div></form></div>
+<div id="confirm-dialog" class="modal" hidden><div class="modal-card"><span class="panel-kicker">Protected action</span><h3 id="confirm-title">Confirm action</h3><p id="confirm-message"></p><label id="confirm-password-field"><span>Observatory password</span><input id="confirm-password" type="password" autocomplete="current-password"></label><label id="confirm-ubuntu-field" hidden><span>Ubuntu password (needed by the package installer)</span><input id="confirm-ubuntu-password" type="password" autocomplete="current-password"></label><div><button id="confirm-cancel" class="quiet-button" type="button">Cancel</button><button id="confirm-accept" class="danger-button" type="button">Confirm</button></div></div></div>
+<div id="password-dialog" class="modal" hidden><form id="password-form" class="modal-card"><span class="panel-kicker">Security</span><h3>Change Observatory password</h3><p>This affects only the Observatory—not your Ubuntu account.</p><label><span>Current password</span><input id="current-password" type="password" autocomplete="current-password" required></label><label><span>New password (at least 10 characters)</span><input id="new-password" type="password" autocomplete="new-password" minlength="10" required></label><label><span>Repeat new password</span><input id="repeat-password" type="password" autocomplete="new-password" minlength="10" required></label><div><button id="password-cancel" class="quiet-button" type="button">Cancel</button><button class="primary-button" type="submit">Change password</button></div><div id="password-error" role="alert"></div></form></div>
+<div id="files-dialog" class="modal file-modal" hidden><div class="modal-card file-manager"><header class="file-head"><div><span class="panel-kicker">Website files</span><h3 id="files-title">File manager</h3><small id="file-count">0 items</small></div><button id="files-close" class="icon-button" type="button" aria-label="Close">×</button></header><nav id="files-breadcrumbs" class="breadcrumbs" aria-label="Current folder"></nav><div class="file-toolbar"><button id="files-up" class="quiet-button" type="button">← Up</button><div class="file-toolbar-actions"><button id="folder-new" class="quiet-button" type="button">＋ New folder</button><label class="primary-button upload-label">Upload<input id="file-upload" type="file" multiple hidden></label></div></div><div id="upload-progress" class="upload-progress" hidden><div><b id="upload-title">Uploading…</b><span id="upload-detail"></span></div><progress id="upload-meter" value="0" max="1"></progress></div><div class="file-columns" aria-hidden="true"><span>Name</span><span>Modified</span><span>Size</span><span>Actions</span></div><div id="file-list" class="file-list"></div><div id="file-empty" class="empty-state">This folder is empty. Use Upload for files, or drop any mixture of files and folders here.</div></div></div>
+<div id="editor-dialog" class="modal" hidden><form id="editor-form" class="modal-card editor-card"><div class="file-head"><div><span class="panel-kicker">Text editor</span><h3 id="editor-title">Edit file</h3></div><button id="editor-close" class="icon-button" type="button" aria-label="Close">×</button></div><textarea id="editor-content" spellcheck="false"></textarea><div><button id="editor-download" class="quiet-button" type="button">↓ Download</button><button id="editor-delete" class="danger-button" type="button">Delete</button><button class="primary-button" type="submit">Save changes</button></div></form></div>
+<div id="site-dialog" class="modal" hidden><form id="site-form" class="modal-card"><span class="panel-kicker">New private website</span><h3>Create website</h3><p>New websites start LAN-only. The starter files adapt to the selected technology.</p><label><span>Folder name</span><input id="site-name" pattern="[a-z0-9][a-z0-9_-]{1,63}" placeholder="my_website" required></label><label><span>Domain</span><input id="site-domain" placeholder="example.com" required></label><label><span>Type</span><select id="site-type"><option value="static">Static files</option><option value="python">Python backend</option><option value="php">PHP backend</option><option value="proxy">Proxy to another server</option></select></label><label id="site-port-field" hidden><span id="site-port-label">Python port</span><input id="site-port" type="number" min="8099" max="8999" value="8103"></label><label id="site-upstream-field" hidden><span>Upstream URL</span><input id="site-upstream" placeholder="http://192.168.31.7:80"></label><div><button id="site-cancel" class="quiet-button" type="button">Cancel</button><button class="primary-button" type="submit">Create website</button></div><div id="site-error" role="alert"></div></form></div>
+<div id="site-delete-dialog" class="modal destructive-modal" hidden><form id="site-delete-form" class="modal-card"><span class="panel-kicker">Website removal</span><h3>Remove <span id="site-delete-domain"></span>?</h3><p>The site will stop serving and its complete folder will be moved to a recoverable quarantine. Type the website folder name to continue.</p><label><span>Type <b id="site-delete-required"></b></span><input id="site-delete-confirmation" autocomplete="off" required></label><div><button id="site-delete-cancel" class="quiet-button" type="button">Cancel</button><button class="danger-button" type="submit">Continue</button></div><div id="site-delete-error" role="alert"></div></form></div>
+<div id="server-config-dialog" class="modal" hidden><form id="server-config-form" class="modal-card editor-card"><div class="file-head"><div><span class="panel-kicker">Global settings</span><h3>Server config.json</h3></div><button id="server-config-close" class="icon-button" type="button" aria-label="Close">×</button></div><textarea id="server-config-content" spellcheck="false"></textarea><div><button id="server-config-cancel" class="quiet-button" type="button">Cancel</button><button class="primary-button" type="submit">Save configuration</button></div><div id="server-config-error" role="alert"></div></form></div>
+<div id="toast" class="toast" hidden></div>
+  <script src="/app.js?v=20261024"></script>
+</body>
+</html>
