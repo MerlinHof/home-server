@@ -37,7 +37,6 @@ import xml.etree.ElementTree as ET
 
 from support.monitoring import MonitoringStore
 from support.deployments import DeploymentService, github_config, server_update_config
-from support import still_migration
 from support.php_runtime import PHP_PACKAGES, PHP_SOCKET, fpm_running, fpm_service
 
 ROOT = Path(__file__).resolve().parent
@@ -939,7 +938,6 @@ class Manager:
         self.offline_gap_recorded = False
         self.active_alerts: dict[str, dict[str, str]] = {}
         self.deployments = DeploymentService(ROOT)
-        still_migration.recover(ROOT, self.deployments)
         self.deployments.recover_interrupted()
         self.deploy_requests = queue.Queue(maxsize=100)
         self.deploy_results = queue.Queue()
@@ -953,9 +951,6 @@ class Manager:
             except queue.Empty: continue
             changed = False
             try:
-                if action == "convert_still":
-                    changed = still_migration.convert(ROOT, self.deployments)
-                    continue
                 cfg, target, runtime_cfg = self.deployments.targets()[name]
                 if action == "check":
                     status = self.deployments.check(name, cfg)
@@ -1056,9 +1051,6 @@ class Manager:
                     self.monitoring.event("backend_restart", "Backend restart requested from Server Observatory", name)
                 elif action == "refresh_updates":
                     self.check_updates()
-                elif action == "convert_still" and name == still_migration.NAME:
-                    if still_migration.eligible(ROOT):
-                        self.queue_deployment(name, "convert_still")
                 elif action in {"github_check", "github_deploy"}:
                     if name in self.deployments.targets():
                         self.queue_deployment(name, "check" if action == "github_check" else "deploy", request.get("revision"))
