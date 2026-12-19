@@ -1,0 +1,13 @@
+{
+  "public": true,
+  "type": "python",
+  "domain": "server.merlinhof.de",
+  "aliases": [],
+  "entrypoint": "server.py",
+  "port": 8099,
+  "environment": {},
+  "health_path": "/api/session",
+  "ddns": {"enabled": false},
+  "security": {"hsts": true, "max_request_body": "10GB"},
+  "note": "Password-protected Server Control. HTTPS via Caddy and direct LAN access on port 8099."
+}
