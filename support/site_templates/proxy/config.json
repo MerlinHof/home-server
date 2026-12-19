@@ -1,0 +1,19 @@
+{
+  "public": false,
+  "domain": "{{DOMAIN}}",
+  "aliases": ["www.{{DOMAIN}}"],
+  "type": "proxy",
+  "upstream": "http://192.168.1.100:80",
+  "health_path": "/",
+  "ddns": {
+    "enabled": false,
+    "provider": "namecheap",
+    "password": "REPLACE_WITH_NAMECHEAP_DDNS_PASSWORD",
+    "hosts": ["@", "www"]
+  },
+  "security": {
+    "max_request_body": "10MB",
+    "hsts": true
+  },
+  "note": "Created privately from Server Control."
+}
