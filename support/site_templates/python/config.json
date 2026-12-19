@@ -1,0 +1,21 @@
+{
+  "public": false,
+  "domain": "{{DOMAIN}}",
+  "aliases": ["www.{{DOMAIN}}"],
+  "type": "python",
+  "entrypoint": "server.py",
+  "port": 0,
+  "environment": {},
+  "health_path": "/",
+  "ddns": {
+    "enabled": false,
+    "provider": "namecheap",
+    "password": "REPLACE_WITH_NAMECHEAP_DDNS_PASSWORD",
+    "hosts": ["@", "www"]
+  },
+  "security": {
+    "max_request_body": "10MB",
+    "hsts": true
+  },
+  "note": "Created privately from Server Control."
+}
