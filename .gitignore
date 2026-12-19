@@ -1,0 +1,22 @@
+# Hosted applications are kept independently. Only the server dashboard is source here.
+/websites/*
+!/websites/server_dashboard/
+
+# Runtime state, authentication hashes, backups, logs, database files
+/.server_runtime/
+__pycache__/
+*.py[cod]
+*.sqlite*
+*.db
+*.log
+*.bak
+*.backup*
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+/.agents/
+/.aws/
+/.codex/
+.DS_Store
