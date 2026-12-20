@@ -267,7 +267,9 @@ You can configure a GitHub deployment at creation time or add a `github` block t
 | `interval_seconds` | 60–86400 seconds, default 300 |
 | `preserve` | Exact relative file or directory paths within local `website/`, including descendants |
 
-Once created, the website row in **Websites** shows its GitHub repository, revision, update status and policy. Select **Check GitHub** to check immediately. In manual mode, **Deploy** or **Update** appears on that row only when a new revision is available. The **Manual / Auto** control switches the update policy without editing JSON. New sites default to local-only; enable **Publish via HTTPS** in the creation dialog if they should be publicly routed. A manual deployment targets the **exact checked commit**, not a silently changed branch. If the branch changes while fetching, check again. Automatic mode checks and deploys a new `main` revision when possible. The updater fetches Git tree metadata using a blob-filtered shallow clone, reuses byte-identical local files, and downloads only missing or changed Git blobs. Protected paths are excluded before blob retrieval. Only changed managed files are written; unchanged files are not replaced. A failed check does not stop the running application.
+Once created, the website row in **Websites** shows its favicon (or an initial if no local icon is available), runtime, GitHub repository, revision and update status. A manual site shows **Update** only when a new revision is available, including the first deploy. Automatic sites deploy new `main` revisions when possible and do not show an Update button. To change a site's policy later, set `github.auto_update` in its local config. A manual update targets the exact checked commit, not a silently changed branch. The updater fetches Git tree metadata using a blob-filtered shallow clone, reuses byte-identical local files, and downloads only missing or changed Git blobs. Protected paths are excluded before blob retrieval. Only changed managed files are written; unchanged files are not replaced. A failed check does not stop the running application.
+
+Observatory uses local favicon files or icon links from the site's local entry page. To specify a nonstandard file, use `"favicon": "static/brand-mark.svg"` in the website's `config.json` (path relative to its `website/` folder). It does not fetch icon URLs from remote services or proxy upstreams.
 
 ### Why deployment won't overwrite your data
 
@@ -289,7 +291,7 @@ No special site-specific migration feature is required. Existing website configu
 1. Back up the entire site, including the database (use its database-native backup mechanism), uploads, keys and configuration.
 2. Locate its correct repository and confirm the runtime, entry point or public root.
 3. In **Websites → Open files → config.json**, add the `github` object from the example. Begin with `auto_update: false`, and list every application-specific mutable path in `preserve`.
-4. Select **Check GitHub**, then **Deploy**. Identical local files are adopted. If a collision is reported, compare the local and repository versions, back up the local code, and intentionally resolve the conflict. Do not remove any user-data paths. If changing a runtime entry point, coordinate the change with the initial release.
+4. Wait for the next check, then select **Update**. Identical local files are adopted. If a collision is reported, compare the local and repository versions, back up the local code, and intentionally resolve the conflict. Do not remove any user-data paths. If changing a runtime entry point, coordinate the change with the initial release.
 5. Check the revision, uptime and actual app functionality (including sign-in, existing records and uploads). Only then enable **Auto** if desired.
 
 ### Deployment limits and behavior

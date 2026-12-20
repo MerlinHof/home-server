@@ -57,10 +57,19 @@ function repositoryLine(item){
   const state=item.status||"waiting",link=`https://github.com/${item.repository}`;
   return `<div class="repository-line"><a class="repo-name" href="${esc(link)}" target="_blank" rel="noopener noreferrer" title="${esc(item.repository)}">${esc(item.repository)}</a><span>· main</span>${item.installed?`<code>${esc(revisionLabel(item.installed))}</code>`:""}<span class="git-status ${esc(state)}" title="${esc(checkTime(item.checked_at))}"><i></i>${esc(deploymentStatus(item))}</span></div>${item.error?`<p class="repo-error">${esc(item.error)}</p>`:""}`;
 }
+const runtimeLabel = type => ({static:"Static HTML",python:"Python",php:"PHP",proxy:"Reverse proxy"})[type] || "Website";
+function websiteKind(type, github){
+  return `<span class="kind website-kind">${github?"GitHub + ":""}${runtimeLabel(type)}</span>`;
+}
+function websiteIdentity(name, domain, details){
+  return `<div class="website-identity"><span class="site-icon" aria-hidden="true"><span>${esc((domain||name||"?").charAt(0).toUpperCase())}</span>${name?`<img alt="" decoding="async" loading="lazy" src="/api/site-favicon?site=${esc(encodeURIComponent(name))}">`:""}</span><div class="service-copy">${details}</div></div>`;
+}
+document.addEventListener("load",event=>{
+  if(event.target.matches?.(".site-icon img"))event.target.classList.add("ready");
+},true);
 function repositoryActions(name,item){
-  if(!item)return "";
-  const busy=workingDeployment(item),disabled=busy?"disabled":"";
-  return `<button type="button" class="quiet-button git-policy-button ${item.auto_update?"auto":"manual"}" data-deploy-policy="${esc(name)}" data-enable="${!item.auto_update}" title="${item.auto_update?"Switch to manual updates":"Enable automatic updates"}" ${disabled}>${item.auto_update?"Auto":"Manual"}</button><button type="button" class="mini-control icon-control" data-deploy-check="${esc(name)}" aria-label="Check GitHub" data-tip="Check GitHub" ${disabled}>${controlIcons["↻"]}</button>${!item.auto_update&&updateAvailable(item)?`<button type="button" class="primary-button inline-update" data-deploy-apply="${esc(name)}" data-revision="${esc(item.remote)}">${item.installed?"Update":"Deploy"}</button>`:""}`;
+  if(item?.auto_update || !updateAvailable(item))return "";
+  return `<button type="button" class="primary-button inline-update" data-deploy-apply="${esc(name)}" data-revision="${esc(item.remote)}">Update</button>`;
 }
 function renderServerRelease(current){
   const item=current.deployments?.server, host=$("#server-deployment");$("#release-version").textContent=`v${current.version||"—"}`;
@@ -100,12 +109,13 @@ function renderLive(current){
   const serviceCard=p=>{
     const name=namesByDomain[p.name],site=name?current.websites[name]:null,isSystem=!site,repo=site?current.deployments?.["site-"+name]:null;
     const canPause=!!site?.public,canRestart=(isSystem&&current.privileged_controls_available)||["python","php"].includes(site?.type),systemService=p.name==="Caddy"?"caddy":p.name==="PHP-FPM"?"php-fpm":"server-manager",pauseAction=site?.paused?"resume":"pause",restarts=Number(p.restarts||0),visibility=site?`<span class="visibility ${site.public?"public":"local"}">${site.public?"● Public":"⌂ Local"}</span>`:"",deleteAttrs=name==="server_dashboard"?'disabled':`data-delete-site="${esc(name)}"`,pauseButton=isSystem?"":iconButton(site?.paused?"▶":"Ⅱ",site?.paused?"Resume website":"Pause website",canPause?`data-site="${esc(name)}" data-action="${pauseAction}"`:"disabled",site?.paused?"resume":"pause");
-    return `<article class="service-row ${isSystem?"system-service":"website-service"} ${repo?"github-row":""} status-${esc(p.status)}"><div class="service-copy"><div><b>${esc(p.name)}</b><span class="kind">${esc(p.kind)}</span>${visibility}<span class="state badge-state ${esc(p.status)}"><i></i>${esc(p.status)}</span>${restarts?`<span class="restart-badge">${restarts} restart${restarts===1?"":"s"}</span>`:""}</div><div class="detail">${esc(p.detail)}</div>${repositoryLine(repo)}</div><div class="site-controls">${repositoryActions("site-"+name,repo)}${pauseButton}${iconButton("↻",isSystem?`Restart ${p.name}`:"Restart backend",canRestart?(isSystem?`data-service="${systemService}" data-action="restart"`:`data-site="${esc(name)}" data-action="restart"`):"disabled")}${isSystem?"":iconButton("▣","Open files",`data-files="${esc(name)}"`,"file-button")+iconButton("⌫","Delete website",deleteAttrs,"delete-site-button")}</div></article>`;
+    const details=`<div><b>${esc(p.name)}</b>${isSystem?`<span class="kind">${esc(p.kind)}</span>`:websiteKind(site.type,repo||site.github)}${visibility}<span class="state badge-state ${esc(p.status)}"><i></i>${esc(p.status)}</span>${restarts?`<span class="restart-badge">${restarts} restart${restarts===1?"":"s"}</span>`:""}</div><div class="detail">${esc(p.detail)}</div>${repositoryLine(repo)}`;
+    return `<article class="service-row ${isSystem?"system-service":"website-service"} ${repo?"github-row":""} status-${esc(p.status)}">${isSystem?`<div class="service-copy">${details}</div>`:websiteIdentity(name,p.name,details)}<div class="site-controls">${repositoryActions("site-"+name,repo)}${pauseButton}${iconButton("↻",isSystem?`Restart ${p.name}`:"Restart backend",canRestart?(isSystem?`data-service="${systemService}" data-action="restart"`:`data-site="${esc(name)}" data-action="restart"`):"disabled")}${isSystem?"":iconButton("▣","Open files",`data-files="${esc(name)}"`,"file-button")+iconButton("⌫","Delete website",deleteAttrs,"delete-site-button")}</div></article>`;
   };
   const systemNames=["Server Manager","Caddy","PHP-FPM"];
   stableMarkup($("#system-service-list"),processes.filter(p=>systemNames.includes(p.name)).map(serviceCard).join(""));
   const pending=Object.entries(current.deployments||{}).filter(([id])=>id.startsWith("site-")&&!current.websites?.[id.slice(5)]);
-  const pendingRows=pending.map(([id,item])=>{const name=id.slice(5);return `<article class="service-row github-row git-pending-row"><div class="service-copy"><div><b>${esc(item.domain||name)}</b><span class="kind">GitHub · ${esc(item.runtime||"website")}</span><span class="state">Not deployed</span></div>${repositoryLine(item)}</div><div class="site-controls">${repositoryActions(id,item)}${iconButton("▣","Open files",`data-files="${esc(name)}"`)}${iconButton("⌫","Remove website",`data-delete-site="${esc(name)}"`)}</div></article>`;});
+  const pendingRows=pending.map(([id,item])=>{const name=id.slice(5);return `<article class="service-row github-row git-pending-row">${websiteIdentity(name,item.domain,`<div><b>${esc(item.domain||name)}</b>${websiteKind(item.runtime,true)}<span class="state">Not deployed</span></div>${repositoryLine(item)}`)}<div class="site-controls">${repositoryActions(id,item)}${iconButton("▣","Open files",`data-files="${esc(name)}"`)}${iconButton("⌫","Remove website",`data-delete-site="${esc(name)}"`)}</div></article>`;});
   const normal=processes.filter(p=>!systemNames.includes(p.name));
   stableMarkup($("#website-service-list"),normal.map(serviceCard).concat(pendingRows).join("")||'<div class="empty-state">No websites yet.</div>');
   const count=normal.length+pending.length,updatesAvailable=Object.entries(current.deployments||{}).filter(([id,item])=>id.startsWith("site-")&&!item.auto_update&&updateAvailable(item)).length;

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Authenticated control room with LAN access and trusted local HTTPS proxy support."""
 
+from html.parser import HTMLParser
 from http.cookies import SimpleCookie
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import hashlib, hmac, ipaddress, json, mimetypes, os, re, secrets, shutil, socket, sys, threading, time
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 WEBSITE_ROOT = Path(__file__).resolve().parent
 SERVER_ROOT = WEBSITE_ROOT.parents[2]
@@ -132,6 +133,64 @@ def site_path(name: str, relative: str = "") -> Path:
         cursor /= part
         if cursor.is_symlink(): raise ValueError("Symbolic links are not managed here")
     return target
+
+
+FAVICON_TYPES = {".ico": "image/x-icon", ".svg": "image/svg+xml", ".png": "image/png",
+                 ".webp": "image/webp", ".gif": "image/gif", ".jpg": "image/jpeg",
+                 ".jpeg": "image/jpeg", ".avif": "image/avif"}
+FAVICON_LIMIT = 256 * 1024
+
+
+class IconLinks(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "link": return
+        attrs = dict(attrs)
+        rel = (attrs.get("rel") or "").lower().split()
+        if "icon" in rel or "apple-touch-icon" in rel:
+            self.links.append(attrs.get("href") or "")
+
+
+def website_favicon(name: str):
+    """Discover a local favicon without fetching remote or upstream URLs."""
+    cfg = read_json(site_path(name, "config.json"), {})
+    root = cfg.get("root") if cfg.get("type") in {"static", "php"} else "."
+    base = "website" if root in {None, "", "."} else f"website/{root}"
+    candidates = []
+    explicit = cfg.get("favicon")
+    if isinstance(explicit, str) and explicit:
+        candidates.append(f"website/{explicit.lstrip('/')}")
+    for document in ("index.html", "index.php", "public/index.html", "templates/index.html"):
+        try:
+            path = site_path(name, f"{base}/{document}")
+            if not path.is_file(): continue
+            with path.open("rb") as handle:
+                parser = IconLinks()
+                parser.feed(handle.read(64 * 1024).decode("utf-8", "replace"))
+            for link in parser.links:
+                url = urlsplit(link)
+                if not url.scheme and not url.netloc and url.path:
+                    candidates.append(f"{base}/{unquote(url.path).lstrip('/')}")
+        except (ValueError, OSError):
+            continue
+    for folder in ("", "static/", "public/", "assets/", "static/images/"):
+        for filename in ("favicon.ico", "favicon.svg", "favicon.png", "favicon.webp", "apple-touch-icon.png"):
+            candidates.append(f"{base}/{folder}{filename}")
+    for candidate in dict.fromkeys(candidates):
+        try:
+            path = site_path(name, candidate)
+            mime = FAVICON_TYPES.get(path.suffix.lower())
+            if not mime or not path.is_file() or path.stat().st_size > FAVICON_LIMIT: continue
+            with path.open("rb") as handle:
+                body = handle.read(FAVICON_LIMIT + 1)
+            if 0 < len(body) <= FAVICON_LIMIT:
+                return mime, body
+        except (ValueError, OSError):
+            continue
+    return None
 
 
 def list_files(name: str, relative: str) -> dict:
@@ -276,6 +335,24 @@ class Handler(SimpleHTTPRequestHandler):
                 current["deployments"][name].update(repository=cfg["repository"], auto_update=cfg["auto_update"], preserve=cfg["preserve"], transport=cfg["transport"], source=cfg["source"], domain=runtime.get("domain"), runtime=runtime.get("type"), public=runtime.get("public", False))
             current["version"] = (SERVER_ROOT / "VERSION").read_text().strip() if (SERVER_ROOT / "VERSION").is_file() else "legacy"
             return self.json_response(200, {"current": current, "history": history_for(hours)})
+        if parsed.path == "/api/site-favicon":
+            if not self.require_session(): return
+            name = parse_qs(parsed.query).get("site", [""])[0]
+            try: icon = website_favicon(name)
+            except (ValueError, OSError, TypeError, AttributeError): icon = None
+            if not icon:
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers(); return
+            mime, body = icon
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(body)))
+            # SVG may contain active content if opened directly. Keep it isolated
+            # from the authenticated dashboard even outside an image element.
+            self.send_header("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.end_headers(); self.wfile.write(body); return
         if parsed.path == "/api/files":
             if not self.require_session(): return
             query = parse_qs(parsed.query)
