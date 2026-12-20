@@ -21,11 +21,13 @@ import platform
 import queue
 import pwd
 import re
+import secrets
 import shutil
 import signal
 import socket
 import ssl
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -37,6 +39,8 @@ import xml.etree.ElementTree as ET
 
 from support.monitoring import MonitoringStore
 from support.deployments import DeploymentService, github_config, server_update_config
+from support.site_config import compact_global, compact_site, RUNTIME_FIELDS
+from support.site_lock import LockServer, PREFIX as LOCK_PREFIX, PORT as LOCK_PORT
 from support.php_runtime import PHP_PACKAGES, PHP_SOCKET, fpm_running, fpm_service
 
 ROOT = Path(__file__).resolve().parent
@@ -178,7 +182,27 @@ def safe_relative(value: str, base: Path) -> Path:
     return resolved
 
 
-def load_sites() -> dict[str, dict[str, Any]]:
+def write_site_config(path: Path, config: dict, original=None) -> None:
+    """Replace with an owner-only file; avoid overwriting a concurrent manual edit."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".config-", delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            handle.write((json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode())
+            handle.flush()
+            os.fsync(handle.fileno())
+            if original is not None and path.read_bytes() != original:
+                return
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def validate_lock_scope(cfg):
+    if cfg.get("password") and (not cfg.get("public") or "localhost" in [cfg.get("domain"), *cfg.get("aliases", [])]):
+        raise ValueError("A website password lock needs an HTTPS domain; enable public routing first")
+
+
+def load_sites(*, compact: bool = False) -> dict[str, dict[str, Any]]:
     SITE_ERRORS.clear()
     sites: dict[str, dict[str, Any]] = {}
     if not SITES_DIR.exists():
@@ -191,25 +215,25 @@ def load_sites() -> dict[str, dict[str, Any]]:
             log.warning("Ignoring %s: config.json is missing", folder.name)
             continue
         try:
-            cfg = read_json(config_path)
-            if not isinstance(cfg, dict):
-                raise ValueError("config root must be an object")
+            original = config_path.read_bytes()
+            raw = json.loads(original)
+            cfg = saved = compact_site(raw)
+            cfg = saved.copy()
             if not isinstance(cfg.get("public", False), bool):
                 raise ValueError("public must be true or false")
             kind = cfg.get("type")
             if kind not in {"python", "php", "static", "proxy"}:
                 raise ValueError("type must be 'python', 'php', 'static' or 'proxy'")
-            common = {"public", "domain", "aliases", "type", "health_path", "ddns", "security", "note", "github"}
+            common = {"public", "domain", "aliases", "type", "health_path", "ddns", "security", "note", "github", "password", "favicon"}
             if "github" in cfg:
                 if kind not in {"static", "python", "php"} or folder.name == "server_dashboard":
                     raise ValueError("GitHub deployments require a static, Python or PHP website")
                 cfg["github"] = github_config(cfg["github"])
-            type_keys = {"python": {"entrypoint", "port", "environment"},
-                         "php": {"root", "port", "rewrites", "private_paths"},
-                         "static": {"root"}, "proxy": {"upstream"}}[kind]
+            type_keys = RUNTIME_FIELDS[kind]
             unknown = set(cfg) - common - type_keys
             if unknown:
                 raise ValueError(f"unknown setting: {sorted(unknown)[0]}")
+            cfg.setdefault("public", False)
             if not isinstance(cfg.get("aliases", []), list):
                 raise ValueError("aliases must be a list")
             health_path = cfg.get("health_path", "/")
@@ -247,11 +271,21 @@ def load_sites() -> dict[str, dict[str, Any]]:
             domains = [domain, *aliases]
             if len(domains) != len(set(domains)):
                 raise ValueError("domain and aliases must not contain duplicates")
+            validate_lock_scope({**cfg, "domain": domain, "aliases": aliases})
+            if cfg.get("password") and folder.name == "server_dashboard":
+                raise ValueError("Observatory already has its own sign-in; use website locks for hosted sites")
+            if "favicon" in cfg and not isinstance(cfg["favicon"], str):
+                raise ValueError("favicon must be a path relative to website/")
             duplicates = used_domains.intersection(domains)
             if duplicates:
                 raise ValueError(f"domain is already used by another site: {sorted(duplicates)[0]}")
+            def compact_on_disk():
+                if compact and (saved != raw or config_path.stat().st_mode & 0o077) and not config_path.is_symlink():
+                    try: write_site_config(config_path, saved, original)
+                    except OSError: log.warning("Could not compact %s; check file ownership and permissions", config_path)
             website = (folder / "website").resolve()
             if kind == "static" and "github" in cfg and website.is_dir() and not any(website.iterdir()):
+                compact_on_disk()
                 continue  # First deployment pending, do not publish an empty root.
             port = None
             entry = None
@@ -260,11 +294,13 @@ def load_sites() -> dict[str, dict[str, Any]]:
                 if not website.is_dir():
                     raise ValueError("website/ directory is missing")
                 port = int(cfg.get("port", 0))
-                if port not in PORT_RANGE or port in used_ports:
+                if port not in PORT_RANGE or port in used_ports or port == LOCK_PORT:
                     raise ValueError(f"python port must be unique and between {PYTHON_PORT_MIN} and {PYTHON_PORT_MAX}")
                 used_ports.add(port)
                 entry = safe_relative(str(cfg.get("entrypoint", "server.py")), website)
-                if "github" in cfg and not entry.is_file(): continue  # First deployment pending.
+                if "github" in cfg and not entry.is_file():
+                    compact_on_disk()
+                    continue  # First deployment pending.
                 if not entry.is_file() or entry.suffix != ".py":
                     raise ValueError("entrypoint must be an existing .py file in website/")
             elif kind in {"php", "static"}:
@@ -272,16 +308,20 @@ def load_sites() -> dict[str, dict[str, Any]]:
                     raise ValueError("website/ directory is missing")
                 static_root = safe_relative(str(cfg.get("root", ".")), website)
                 if not static_root.is_dir():
-                    if "github" in cfg: continue  # First deployment pending.
+                    if "github" in cfg:
+                        compact_on_disk()
+                        continue  # First deployment pending.
                     raise ValueError(f"{kind} root is not a directory")
                 website = static_root
                 if kind == "php":
                     port = int(cfg.get("port", 0))
-                    if port not in PORT_RANGE or port in used_ports:
+                    if port not in PORT_RANGE or port in used_ports or port == LOCK_PORT:
                         raise ValueError(f"PHP port must be unique and between {PYTHON_PORT_MIN} and {PYTHON_PORT_MAX}")
                     used_ports.add(port)
                     if not ((website / "index.php").is_file() or (website / "index.html").is_file()):
-                        if "github" in cfg: continue  # First deployment pending.
+                        if "github" in cfg:
+                            compact_on_disk()
+                            continue  # First deployment pending.
                         raise ValueError("PHP root must contain index.php or index.html")
             else:
                 parsed = urlsplit(str(cfg.get("upstream", "")))
@@ -306,6 +346,7 @@ def load_sites() -> dict[str, dict[str, Any]]:
             cfg.update({"_name": folder.name, "_folder": folder, "_root": website,
                         "_domain": domain, "_aliases": aliases, "_port": port,
                         "_entry": entry, "_upstream": upstream})
+            compact_on_disk()
             sites[folder.name] = cfg
             used_domains.update(domains)
         except (ValueError, TypeError, OSError) as exc:
@@ -319,7 +360,7 @@ def caddy_escape(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def make_caddyfile(sites: dict[str, dict[str, Any]], *, validation: bool = False) -> str:
+def make_caddyfile(sites: dict[str, dict[str, Any]], *, validation: bool = False, lock_available: bool = True) -> str:
     lines = ["# Generated by server_manager.py. Do not edit.", ""]
     for name, cfg in sites.items():
         if not cfg["public"] and cfg["type"] != "php":
@@ -328,7 +369,7 @@ def make_caddyfile(sites: dict[str, dict[str, Any]], *, validation: bool = False
         # Keep the bundled smoke-test simple: public names get automatic HTTPS,
         # while localhost deliberately uses plain HTTP and needs no local CA trust.
         addresses = [f"http://{item}" if item == "localhost" else item for item in domains] if cfg["public"] else []
-        if cfg["type"] == "php":
+        if cfg["type"] == "php" and not cfg.get("password"):
             addresses.append(f"http://:{cfg['_port']}")
         address = ", ".join(addresses)
         sec = cfg.get("security", {})
@@ -353,6 +394,29 @@ def make_caddyfile(sites: dict[str, dict[str, Any]], *, validation: bool = False
                       "\t\t\troll_size 10MiB", "\t\t\troll_keep 7",
                       "\t\t\troll_keep_for 168h", "\t\t}"]
         lines += ["\t\tformat json", "\t}"]
+        if cfg.get("password") and not lock_available:
+            lines += ['\trespond "Website authentication is unavailable" 503', "}", ""]
+            continue
+        if cfg.get("password"):
+            # Everything except the dedicated login route passes the gateway,
+            # before any rewrite, file serving or backend dispatch.
+            lines += [f"\t@observatory_login path {LOCK_PREFIX}/login",
+                      f"\t@observatory_internal path {LOCK_PREFIX} {LOCK_PREFIX}/*",
+                      "\troute {",
+                      f"\t\treverse_proxy @observatory_login 127.0.0.1:{LOCK_PORT} {{",
+                      f"\t\t\theader_up X-Observatory-Site {caddy_escape(name)}",
+                      "\t\t\theader_up X-Observatory-Host {http.request.hostport}",
+                      "\t\t\theader_up X-Observatory-Client {remote_host}",
+                      "\t\t}", "\t\trespond @observatory_internal 404",
+                      f"\t\tforward_auth 127.0.0.1:{LOCK_PORT} {{",
+                      f"\t\t\turi {LOCK_PREFIX}/verify",
+                      f"\t\t\theader_up X-Observatory-Site {caddy_escape(name)}",
+                      "\t\t\theader_up X-Observatory-Host {http.request.hostport}",
+                      "\t\t}",
+                      '\t\trequest_header Cookie "^__Host-observatory-site=[^;]*(;[ ]*)?" ""',
+                      '\t\trequest_header Cookie ";[ ]*__Host-observatory-site=[^;]*" ""']
+        app_start = len(lines)
+
         if "github" in cfg and cfg["type"] in {"static", "php"}:
             # Keep protected data and credential files out of the web document root.
             protected_paths = ["/.env*", "*/.env*", "*.db*", "*.sqlite*", "*.pem", "*.key", "/.git/*"]
@@ -383,6 +447,9 @@ def make_caddyfile(sites: dict[str, dict[str, Any]], *, validation: bool = False
                       f"\tphp_fastcgi unix/{PHP_SOCKET}", "\tfile_server"]
         else:
             lines.append(f"\treverse_proxy {cfg['_upstream']}")
+        if cfg.get("password"):
+            lines[app_start:] = ["\t" + line for line in lines[app_start:]]
+            lines.append("\t}")
         lines += ["}", ""]
     return "\n".join(lines)
 
@@ -584,7 +651,10 @@ class Backend:
             self.restarts += 1
         env = os.environ.copy()
         env.update({str(k): str(v) for k, v in self.cfg.get("environment", {}).items()})
-        env.update({"SERVER_HOST": "0.0.0.0", "SERVER_PORT": str(self.cfg["_port"]),
+        host = "127.0.0.1" if self.cfg.get("password") else "0.0.0.0"
+        if self.cfg.get("password"):
+            env.update({"BIND_HOST": host, "HOST": host})
+        env.update({"SERVER_HOST": host, "SERVER_PORT": str(self.cfg["_port"]),
                     "PYTHONUNBUFFERED": "1"})
         backend_log = LOG_DIR / f"backend-{self.cfg['_name']}.log"
         self.log_handle = open(backend_log, "ab", buffering=0)
@@ -595,8 +665,8 @@ class Backend:
         )
         self.started = now()
         self.started_mono = time.monotonic()
-        log.info("Started %s for LAN access on 0.0.0.0:%s (pid %s)",
-                 self.cfg["_name"], self.cfg["_port"], self.process.pid)
+        log.info("Started %s on %s:%s (pid %s)",
+                 self.cfg["_name"], host, self.cfg["_port"], self.process.pid)
 
     def stop(self) -> None:
         if self.process and self.process.poll() is None:
@@ -912,6 +982,7 @@ def caddy_is_running() -> bool:
 class Manager:
     def __init__(self):
         self.running = True
+        self.lock_gateway = None
         self.sites: dict[str, dict[str, Any]] = {}
         self.backends: dict[str, Backend] = {}
         self.started_at = now()
@@ -990,7 +1061,11 @@ class Manager:
                 self.reconcile()
         for name, (cfg, _, _) in self.deployments.targets().items():
             state = self.deployments.status(name)
-            if not any(target == name for target, _ in self.deploy_pending) and time.time() - (state.get("checked_at") or 0) >= cfg["interval_seconds"]:
+            checked = state.get("checked_at") or 0
+            changed_source = (state.get("checked_source", ".") != cfg["source"] and
+                              state.get("status") != "error")
+            if not any(target == name for target, _ in self.deploy_pending) and (
+                    changed_source or time.time() - checked >= cfg["interval_seconds"]):
                 self.queue_deployment(name, "check")
 
     def stop(self, *_: Any) -> None:
@@ -1058,7 +1133,7 @@ class Manager:
                 command.unlink(missing_ok=True)
 
     def reconcile(self) -> None:
-        new_sites = load_sites()
+        new_sites = load_sites(compact=True)
         old_sites = self.sites
         current_errors = tuple(SITE_ERRORS)
         if current_errors != self.last_site_errors:
@@ -1071,13 +1146,33 @@ class Manager:
         # Keep its last-known-good configuration until the file is corrected;
         # an actually deleted website folder is still removed normally.
         for name, cfg in old_sites.items():
-            if name not in new_sites and (SITES_DIR / name / "config.json").exists():
+            if name not in new_sites and (path := SITES_DIR / name / "config.json").exists():
+                try: proposed = read_json(path, {})
+                except ValueError: proposed = {}
+                requested = proposed.get("password") if isinstance(proposed, dict) else None
+                if isinstance(requested, dict) and requested.get("enabled") is True and not cfg.get("password"):
+                    continue
                 new_sites[name] = cfg
         old_names, new_names = set(old_sites), set(new_sites)
         active_sites = {name: cfg for name, cfg in new_sites.items() if name not in self.paused}
         prepare_caddy_site_files(active_sites, self.prepared_site_trees)
         prepare_runtime_access_logs(active_sites)
-        new_text = make_caddyfile(active_sites)
+        if any(cfg.get("password") for cfg in active_sites.values()) and self.lock_gateway is None:
+            try:
+                key_path = RUNTIME / "site-lock.key"
+                if not key_path.exists():
+                    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "wb") as file: file.write(secrets.token_bytes(32))
+                key = key_path.read_bytes()
+                if len(key) != 32 or key_path.stat().st_mode & 0o077:
+                    raise OSError("the lock signing key needs owner-only permissions")
+                self.lock_gateway = LockServer(key=key)
+                threading.Thread(target=self.lock_gateway.serve_forever, daemon=True, name="site-password-gateway").start()
+            except OSError:
+                log.error("Could not start site password gateway; protected routes will stay closed")
+        if self.lock_gateway:
+            self.lock_gateway.update(active_sites)
+        new_text = make_caddyfile(active_sites, lock_available=self.lock_gateway is not None)
         changed = new_text != self.config_text
         for name in list(self.backends):
             cfg = new_sites.get(name)
@@ -1371,6 +1466,15 @@ class Manager:
         signal.signal(signal.SIGINT, self.stop)
         next_config = next_ddns = next_snapshot = next_history = next_extended = next_health = next_updates = 0.0
         log.info("Server manager started from %s", ROOT)
+        try:
+            if SERVER_CONFIG_FILE.is_file() and not SERVER_CONFIG_FILE.is_symlink():
+                original = SERVER_CONFIG_FILE.read_bytes()
+                raw = json.loads(original)
+                # The global config was validated at startup; only rewrite that version.
+                if raw == SERVER_CONFIG and (cleaned := compact_global(raw)) != raw:
+                    write_site_config(SERVER_CONFIG_FILE, cleaned, original)
+        except (ValueError, OSError):
+            log.warning("Could not compact the global configuration")
         self.monitoring.event("manager_started", "Server Manager started")
         try:
             while self.running:
@@ -1406,6 +1510,9 @@ class Manager:
                     next_updates = current + 86400
                 time.sleep(1)
         finally:
+            if self.lock_gateway:
+                self.lock_gateway.shutdown()
+                self.lock_gateway.server_close()
             self.monitoring.event("manager_stopped", "Server Manager stopped")
             for backend in self.backends.values():
                 backend.stop()

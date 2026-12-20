@@ -191,18 +191,21 @@ def fetch_snapshot(cfg: dict, expected: str, work: Path, dest: Path, *, self_upd
     actual = run_git(['rev-parse', 'HEAD'], cfg, cwd=clone).decode().strip()
     if actual != expected: raise ValueError('Main changed after the check; check again before deploying')
     algorithm = 'sha256' if len(actual) == 64 else 'sha1'
-    tree = run_git(['ls-tree', '-r', '-z', 'HEAD'], cfg, cwd=clone)
+    # Select the literal subtree before listing entries, so unrelated symlinks,
+    # submodules and blobs cannot affect a subfolder deployment.
+    source = cfg['source']
+    tree_ref = 'HEAD' if source == '.' else f'HEAD:{source}'
+    if source != '.' and run_git(['cat-file', '-t', tree_ref], cfg, cwd=clone).strip() != b'tree':
+        raise ValueError('GitHub source must name a folder')
+    tree = run_git(['ls-tree', '-r', '-z', tree_ref], cfg, cwd=clone)
     allowed = self_allowed if self_update else lambda p: not is_protected(p, cfg['preserve'])
-    prefix = '' if cfg['source'] == '.' else cfg['source'] + '/'
     entries = {}
     for entry in tree.split(b'\0'):
         if not entry: continue
         header, raw = entry.split(b'\t', 1)
         mode, kind, oid = header.decode('ascii').split()
         if mode == '160000': raise ValueError('Git submodules are not supported')
-        path = relative_path(raw.decode('utf-8'))
-        if prefix and not path.startswith(prefix): continue
-        rel = path[len(prefix):]
+        rel = relative_path(raw.decode('utf-8'))
         if not rel or not allowed(rel): continue
         if mode not in {'100644', '100755'} or kind != 'blob':
             raise ValueError(f'Repository contains a symlink or unsupported entry: {rel}')
@@ -402,21 +405,28 @@ class DeploymentService:
         targets['server'] = (server_update_config(settings), self.root, {})
         return targets
 
+    @staticmethod
+    def matches(state, cfg, revision):
+        return (state.get('installed') == revision and state.get('installed_repository') == cfg['repository']
+                and state.get('installed_source', '.') == cfg['source'])
+
     def check(self, name, cfg):
         state = self.status(name)
         try:
             self._set(name, status='checking', error=None)
             head = remote_head(cfg)
-            return self._set(name, repository=cfg['repository'], remote=head, checked_at=int(time.time()),
-                             status='current' if state.get('installed') == head and state.get('installed_repository') == cfg['repository'] else 'available', error=None)
+            return self._set(name, repository=cfg['repository'], checked_source=cfg['source'], remote=head, checked_at=int(time.time()),
+                             status='current' if self.matches(state, cfg, head) else 'available', error=None)
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             return self._set(name, repository=cfg['repository'], status='error', error=str(e), checked_at=int(time.time()))
 
     def deploy(self, name, cfg, target, runtime_cfg, expected):
         state = self.status(name)
         if not re.fullmatch(r'[0-9a-f]{40,64}', str(expected)): raise ValueError('Check for updates first')
-        if state.get('remote') != expected or state.get('repository') != cfg['repository']: raise ValueError('Selected commit is no longer the checked revision')
-        if state.get('installed') == expected and state.get('installed_repository') == cfg['repository']: return False
+        if (state.get('remote') != expected or state.get('repository') != cfg['repository']
+                or state.get('checked_source', '.') != cfg['source']):
+            raise ValueError('Selected commit or source has changed; check GitHub again')
+        if self.matches(state, cfg, expected): return False
         self._set(name, status='deploying', error=None)
         try:
             with tempfile.TemporaryDirectory(prefix='fetch-', dir=self.state_dir) as tmp:
@@ -445,7 +455,7 @@ class DeploymentService:
                                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
                     if result.returncode: raise ValueError('New server release failed configuration validation; files restored')
                 result = apply_overlay(target, staged, files, old, backup, protected=protected, adopt=is_self, validate=validate_release)
-                self._set(name, repository=cfg['repository'], installed=expected, installed_repository=cfg['repository'], remote=expected, status='current',
+                self._set(name, repository=cfg['repository'], installed=expected, installed_repository=cfg['repository'], installed_source=cfg['source'], remote=expected, status='current',
                           manifest=files, deployed_at=int(time.time()), error=None, **result)
                 return True
         except BaseException as e:

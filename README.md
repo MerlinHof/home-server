@@ -244,14 +244,10 @@ You can configure a GitHub deployment at creation time or add a `github` block t
   "type": "python",
   "domain": "app.example.com",
   "port": 8100,
-  "entrypoint": "server.py",
-  "environment": {},
   "github": {
     "repository": "your-account/my-project",
-    "transport": "https",
-    "source": ".",
-    "auto_update": false,
-    "interval_seconds": 300,
+    "source": "apps/web",
+    "auto_update": true,
     "preserve": ["users.json", "user-content", "settings/local.json"]
   }
 }
@@ -262,14 +258,41 @@ You can configure a GitHub deployment at creation time or add a `github` block t
 | `repository` | `owner/name`; only GitHub is accepted |
 | `transport` | `https` for public repositories; `ssh` for private repositories |
 | `identity` | Optional SSH private key filename under `~/.ssh`, never the key itself |
-| `source` | Repository subfolder to deploy, `.` for root |
+| `source` | Repository-relative folder, e.g. `apps/web`. Omit for the repo root. |
 | `auto_update` | `false` (manual approval) or `true` (deploy changed `main`) |
 | `interval_seconds` | 60–86400 seconds, default 300 |
 | `preserve` | Exact relative file or directory paths within local `website/`, including descendants |
 
 Once created, the website row in **Websites** shows its favicon (or an initial if no local icon is available), runtime, GitHub repository, revision and update status. A manual site shows **Update** only when a new revision is available, including the first deploy. Automatic sites deploy new `main` revisions when possible and do not show an Update button. To change a site's policy later, set `github.auto_update` in its local config. A manual update targets the exact checked commit, not a silently changed branch. The updater fetches Git tree metadata using a blob-filtered shallow clone, reuses byte-identical local files, and downloads only missing or changed Git blobs. Protected paths are excluded before blob retrieval. Only changed managed files are written; unchanged files are not replaced. A failed check does not stop the running application.
 
-Observatory uses local favicon files or icon links from the site's local entry page. To specify a nonstandard file, use `"favicon": "static/brand-mark.svg"` in the website's `config.json` (path relative to its `website/` folder). It does not fetch icon URLs from remote services or proxy upstreams.
+With `"source": "apps/web"`, an `apps/web/index.html` in GitHub is deployed as `website/index.html`. Neither sibling folders nor their file contents are deployed. `root`, `entrypoint`, and `preserve` are relative to the deployed `website/` folder, not the original repository root. Changing `source` triggers another deployment of the same commit if needed. Unchanged files tracked under the previous source that disappear from the new source are removed by the normal deployment safeguards; local and protected files are retained.
+
+### Compact configuration
+
+Observatory removes empty optional fields and runtime-specific fields that cannot affect the selected site type. For example, a static site has no Python port or environment, and public HTTPS GitHub access needs no SSH identity. Explicit values that affect behavior, such as `security.hsts: false`, are kept. Unknown non-empty keys are not silently discarded. Valid per-site configs are normalized on the periodic site scan and on save in Observatory. The global config removes empty sections and unused SSH identities on save or restart.
+
+### Password-lock a website
+
+Add this section to the **server-local** `config.json` for the site, not to the app repo or its web folder:
+
+```json
+"password": {
+  "enabled": true,
+  "password": "<your own long unique password>",
+  "remember": true
+}
+```
+
+Save via **Websites → Open files → config.json** or edit it on the server. Observatory replaces the password with a salted hash and sets owner-only permissions on the saved config. Use 12–256 characters. To change it, enter a new `password` field, which replaces the old hash and invalidates cookies. Remove the section or set `enabled: false` to disable the lock.
+
+- `remember: true` stores a secure, HTTP-only cookie for 30 days. Omit it or use `false` for a browser-session cookie with a 12-hour maximum. Browsers that restore sessions may also restore a session cookie; this does not require the password on every tab or page.
+- Locks apply on the site's HTTPS domain and aliases, for static, Python, PHP, and reverse-proxy sites. They do not replace the Observatory dashboard login. Passwords are never accepted over plain HTTP.
+- The lock covers requests through Observatory's Caddy. PHP's direct LAN listener is disabled for locked sites. Python is instructed to bind to loopback; make sure your app honors `SERVER_HOST`, `BIND_HOST`, or `HOST` and does not hard-code a public bind. For existing reverse-proxy upstreams, restrict direct access separately. Remove independent port forwards to origins before relying on the lock.
+- The login endpoint reserves `/.observatory-lock/`. Existing app logins, if any, remain independent.
+
+### Website favicons
+
+The list prefers local icon files. If none are available, Observatory checks the public site's own HTTPS page and standard favicon paths, including sites served by a reverse proxy. It only follows same-host HTTPS icon URLs with public DNS addresses, sends no cookies or credentials, and caches the result. For a private, locked, or CDN-hosted icon, copy the icon into the site's `website/` folder and point to it with `"favicon": "static/brand-mark.svg"` in the site config. If no icon is available, the row shows the site's initial.
 
 ### Why deployment won't overwrite your data
 

@@ -41,7 +41,7 @@ function renderAlerts(alerts){const host=$("#alerts");if(!alerts?.length){host.i
 
 const revisionLabel = value => value ? String(value).slice(0,8) : "Not deployed";
 const checkTime = value => value ? new Date(value*1000).toLocaleString() : "Not checked";
-const updateAvailable = item => item?.status === "available" && !!item.remote && item.remote !== item.installed;
+const updateAvailable = item => item?.status === "available" && !!item.remote && (item.update_available ?? item.remote !== item.installed);
 const workingDeployment = item => ["checking","deploying"].includes(item?.status);
 function deploymentStatus(item){
   if(item.status === "current") return "Up to date";
@@ -61,8 +61,41 @@ const runtimeLabel = type => ({static:"Static HTML",python:"Python",php:"PHP",pr
 function websiteKind(type, github){
   return `<span class="kind website-kind">${github?"GitHub + ":""}${runtimeLabel(type)}</span>`;
 }
+const faviconRequests = new Map(), faviconQueue = [];
+let faviconActive=0;
+function loadFavicons(host){
+  for(const image of host.querySelectorAll(".site-icon img[data-favicon]")){
+    if(image.dataset.iconRequested)continue;
+    image.dataset.iconRequested="true";
+    const url=image.dataset.favicon;
+    if(!faviconRequests.has(url)){
+      faviconRequests.set(url,new Promise(resolve=>faviconQueue.push({url,resolve})));
+    }
+    faviconRequests.get(url).then(source=>{if(source && image.isConnected)image.src=source;});
+  }
+  drainFavicons();
+}
+function drainFavicons(){
+  while(faviconActive<3 && faviconQueue.length){
+    const job=faviconQueue.shift();
+    faviconActive++;
+    fetch(job.url,{signal:AbortSignal.timeout(12000)}).then(async response=>{
+      if(response.status===503 && !job.retried){
+        job.retried=true;
+        setTimeout(()=>{faviconQueue.push(job);drainFavicons();},900);
+        return;
+      }
+      if(!response.ok || response.status===204 || !response.headers.get("content-type")?.startsWith("image/"))return job.resolve(null);
+      const blob=await response.blob();
+      const reader=new FileReader();
+      reader.onload=()=>job.resolve(reader.result);
+      reader.onerror=()=>job.resolve(null);
+      reader.readAsDataURL(blob);
+    }).catch(()=>job.resolve(null)).finally(()=>{faviconActive--;drainFavicons();});
+  }
+}
 function websiteIdentity(name, domain, details){
-  return `<div class="website-identity"><span class="site-icon" aria-hidden="true"><span>${esc((domain||name||"?").charAt(0).toUpperCase())}</span>${name?`<img alt="" decoding="async" loading="lazy" src="/api/site-favicon?site=${esc(encodeURIComponent(name))}">`:""}</span><div class="service-copy">${details}</div></div>`;
+  return `<div class="website-identity"><span class="site-icon" aria-hidden="true"><span>${esc((domain||name||"?").charAt(0).toUpperCase())}</span>${name?`<img alt="" decoding="async" data-favicon="/api/site-favicon?site=${esc(encodeURIComponent(name))}">`:""}</span><div class="service-copy">${details}</div></div>`;
 }
 document.addEventListener("load",event=>{
   if(event.target.matches?.(".site-icon img"))event.target.classList.add("ready");
@@ -118,6 +151,7 @@ function renderLive(current){
   const pendingRows=pending.map(([id,item])=>{const name=id.slice(5);return `<article class="service-row github-row git-pending-row">${websiteIdentity(name,item.domain,`<div><b>${esc(item.domain||name)}</b>${websiteKind(item.runtime,true)}<span class="state">Not deployed</span></div>${repositoryLine(item)}`)}<div class="site-controls">${repositoryActions(id,item)}${iconButton("▣","Open files",`data-files="${esc(name)}"`)}${iconButton("⌫","Remove website",`data-delete-site="${esc(name)}"`)}</div></article>`;});
   const normal=processes.filter(p=>!systemNames.includes(p.name));
   stableMarkup($("#website-service-list"),normal.map(serviceCard).concat(pendingRows).join("")||'<div class="empty-state">No websites yet.</div>');
+  if(!$("#websites").hidden)loadFavicons($("#website-service-list"));
   const count=normal.length+pending.length,updatesAvailable=Object.entries(current.deployments||{}).filter(([id,item])=>id.startsWith("site-")&&!item.auto_update&&updateAvailable(item)).length;
   $("#website-count").textContent=`${count} website${count===1?"":"s"}${updatesAvailable?` · ${updatesAvailable} update${updatesAvailable===1?"":"s"} available`:""}`;
   const allSites=Object.values(current.websites||{}),healthySites=allSites.filter(site=>site.status==="online"&&(!site.health||site.health.ok)).length,publicCount=allSites.filter(site=>site.public).length,dynamicCount=allSites.filter(site=>["python","php"].includes(site.type)).length,totalRestarts=allSites.reduce((sum,site)=>sum+(site.restart_count||0),0);$("#website-summary").innerHTML=summaryItem("Websites healthy",`${healthySites} of ${allSites.length}`,"current state","green",allSites.length?healthySites/allSites.length*100:0)+summaryItem("Public websites",publicCount,`${allSites.length-publicCount} LAN-only`,"blue",allSites.length?publicCount/allSites.length*100:0)+summaryItem("Dynamic backends",dynamicCount,`${allSites.filter(s=>s.type==="python").length} Python · ${allSites.filter(s=>s.type==="php").length} PHP`,"purple",allSites.length?dynamicCount/allSites.length*100:0)+summaryItem("Backend restarts",totalRestarts,"since manager start",totalRestarts?"amber":"green",Math.min(100,totalRestarts/3*100));
@@ -213,7 +247,7 @@ async function uploadDropped(records){if(!records.length)return;const total=reco
 const fileManager=$(".file-manager");fileManager.addEventListener("dragover",event=>{event.preventDefault();fileManager.classList.add("drop-ready");});fileManager.addEventListener("dragleave",event=>{if(!fileManager.contains(event.relatedTarget))fileManager.classList.remove("drop-ready");});fileManager.addEventListener("drop",async event=>{event.preventDefault();fileManager.classList.remove("drop-ready");await uploadDropped(await droppedEntries(event.dataTransfer));});
 const globalHealth=$("#global-health"),alertsHost=$("#alerts");if(globalHealth&&alertsHost)globalHealth.append(alertsHost);
 const serverPanels=$("#server-panels"),systemSection=$("#system"),coreServices=$("#system-service-list")?.closest(".service-group"),configPanel=$("#edit-server-config")?.closest(".panel");if(serverPanels){if(configPanel)serverPanels.append(configPanel);if(coreServices)serverPanels.append(coreServices);if(systemSection)for(const child of [...systemSection.children])if(!child.classList.contains("section-title"))serverPanels.append(child);}systemSection?.remove();
-function activateTab(name,updateHash=true){if(name==="deployments")name="websites";const requested=document.getElementById(name),selected=requested?.classList.contains("dashboard-section")?requested:document.getElementById("overview");$("#page-title").textContent=document.querySelector(`.tab-bar [data-tab="${selected.id}"] span`)?.textContent||"Overview";document.querySelectorAll(".dashboard-section").forEach(section=>section.hidden=section!==selected);document.querySelectorAll(".tab-bar [data-tab]").forEach(button=>{const active=button.dataset.tab===selected.id;button.classList.toggle("active",active);button.setAttribute("aria-selected",String(active));});if(updateHash)history.replaceState(null,"",`#${selected.id}`);document.documentElement.scrollTop=0;document.body.scrollTop=0;setTimeout(()=>{if(historyData.range)renderHistory(currentData,historyData);},0);}
+function activateTab(name,updateHash=true){if(name==="deployments")name="websites";const requested=document.getElementById(name),selected=requested?.classList.contains("dashboard-section")?requested:document.getElementById("overview");$("#page-title").textContent=document.querySelector(`.tab-bar [data-tab="${selected.id}"] span`)?.textContent||"Overview";document.querySelectorAll(".dashboard-section").forEach(section=>section.hidden=section!==selected);document.querySelectorAll(".tab-bar [data-tab]").forEach(button=>{const active=button.dataset.tab===selected.id;button.classList.toggle("active",active);button.setAttribute("aria-selected",String(active));});if(updateHash)history.replaceState(null,"",`#${selected.id}`);if(selected.id==="websites")loadFavicons($("#website-service-list"));document.documentElement.scrollTop=0;document.body.scrollTop=0;setTimeout(()=>{if(historyData.range)renderHistory(currentData,historyData);},0);}
 $(".tab-bar").addEventListener("click",event=>{const button=event.target.closest("[data-tab]");if(button)activateTab(button.dataset.tab);});
 activateTab(location.hash.slice(1)||"overview",false);
 

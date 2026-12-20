@@ -13,8 +13,10 @@ SERVER_ROOT = WEBSITE_ROOT.parents[2]
 sys.path.insert(0, str(SERVER_ROOT))
 from server_manager import (CONTROL_COMMAND_DIR, HISTORY_FILE, MONITORING_SNAPSHOT_FILE,
                             SITE_CONTROL_FILE, UPDATE_INSTALL_STATE_FILE,
-                            atomic_json, load_server_config, read_json)
+                            atomic_json, load_server_config, read_json, validate_lock_scope, write_site_config)
 from support.monitoring import MonitoringStore
+from support.site_config import compact_global, compact_site
+from support.site_icons import BUSY as ICON_BUSY, public_favicon
 from support.deployments import DeploymentService, github_config, server_update_config
 
 PORT, HOST = int(os.environ["SERVER_PORT"]), os.environ.get("SERVER_HOST", "0.0.0.0")
@@ -155,7 +157,7 @@ class IconLinks(HTMLParser):
 
 
 def website_favicon(name: str):
-    """Discover a local favicon without fetching remote or upstream URLs."""
+    """Prefer a local favicon; otherwise use the site’s public HTTPS origin."""
     cfg = read_json(site_path(name, "config.json"), {})
     root = cfg.get("root") if cfg.get("type") in {"static", "php"} else "."
     base = "website" if root in {None, "", "."} else f"website/{root}"
@@ -190,6 +192,11 @@ def website_favicon(name: str):
                 return mime, body
         except (ValueError, OSError):
             continue
+    password = cfg.get("password")
+    if cfg.get("public") is True and not (isinstance(password, dict) and password.get("enabled") is True):
+        domain = cfg.get("domain", "")
+        if isinstance(domain, str):
+            return public_favicon(domain.strip().lower().rstrip("."), IconLinks, FAVICON_TYPES.values(), FAVICON_LIMIT)
     return None
 
 
@@ -331,8 +338,16 @@ class Handler(SimpleHTTPRequestHandler):
             current["deployments"] = {}
             for name, (cfg, _, runtime) in DEPLOYMENTS.targets().items():
                 state = DEPLOYMENTS.status(name)
+                update_available = (state.get("status") == "available" and
+                                    state.get("repository") == cfg["repository"] and
+                                    state.get("checked_source", ".") == cfg["source"] and
+                                    not DEPLOYMENTS.matches(state, cfg, state.get("remote")))
                 current["deployments"][name] = {k: state.get(k) for k in ("installed", "remote", "status", "error", "checked_at", "deployed_at", "changed_files")}
-                current["deployments"][name].update(repository=cfg["repository"], auto_update=cfg["auto_update"], preserve=cfg["preserve"], transport=cfg["transport"], source=cfg["source"], domain=runtime.get("domain"), runtime=runtime.get("type"), public=runtime.get("public", False))
+                current["deployments"][name].update(
+                    repository=cfg["repository"], auto_update=cfg["auto_update"], preserve=cfg["preserve"],
+                    transport=cfg["transport"], source=cfg["source"], update_available=update_available,
+                    domain=runtime.get("domain"), runtime=runtime.get("type"), public=runtime.get("public", False),
+                )
             current["version"] = (SERVER_ROOT / "VERSION").read_text().strip() if (SERVER_ROOT / "VERSION").is_file() else "legacy"
             return self.json_response(200, {"current": current, "history": history_for(hours)})
         if parsed.path == "/api/site-favicon":
@@ -340,6 +355,8 @@ class Handler(SimpleHTTPRequestHandler):
             name = parse_qs(parsed.query).get("site", [""])[0]
             try: icon = website_favicon(name)
             except (ValueError, OSError, TypeError, AttributeError): icon = None
+            if icon is ICON_BUSY:
+                return self.json_response(503, {"error": "Icon lookup busy; retry shortly"})
             if not icon:
                 self.send_response(204)
                 self.send_header("Content-Length", "0")
@@ -447,7 +464,7 @@ class Handler(SimpleHTTPRequestHandler):
                         target = site_path(name[5:], "config.json")
                         config = read_json(target, {}); settings = dict(config.get("github", {})); settings["auto_update"] = enabled
                         github_config(settings); config["github"] = settings
-                    atomic_bytes(target, (json.dumps(config, indent=2) + "\n").encode())
+                    write_site_config(target, compact_global(config) if name == "server" else compact_site(config))
                 if enabled:
                     atomic_json(CONTROL_COMMAND_DIR / f"{time.time_ns()}-deployment.json", {"site": name, "action": "github_check"}, 0o600)
                 return self.json_response(200, {"ok": True, "auto_update": enabled})
@@ -459,7 +476,11 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.json_response(400, {"error": "Invalid deployment target or action"})
             state = DEPLOYMENTS.status(name)
             if state.get("status") == "deploying": return self.json_response(409, {"error": "Deployment already in progress"})
-            if action == "deploy" and (not isinstance(revision, str) or state.get("remote") != revision or state.get("installed") == revision):
+            config = DEPLOYMENTS.targets()[name][0]
+            if action == "deploy" and (not isinstance(revision, str) or state.get("remote") != revision
+                                       or state.get("repository") != config["repository"]
+                                       or state.get("checked_source", ".") != config["source"]
+                                       or DEPLOYMENTS.matches(state, config, revision)):
                 return self.json_response(400, {"error": "Check for a new revision first"})
             atomic_json(CONTROL_COMMAND_DIR / f"{time.time_ns()}-deployment.json", {"site": name, "action": "github_" + action, "revision": revision}, 0o600)
             return self.json_response(202, {"ok": True})
@@ -529,12 +550,17 @@ class Handler(SimpleHTTPRequestHandler):
                 target = site_path(str(body.get("site", "")), str(body.get("path", "")))
                 content = str(body.get("content", "")).encode()
                 if len(content) > MAX_TEXT_BYTES or not target.is_file(): raise ValueError("File is unavailable or too large")
-                atomic_bytes(target, content); return self.json_response(200, {"ok": True})
+                if target == site_root(str(body.get("site", ""))) / "config.json":
+                    site_cfg = compact_site(json.loads(content))
+                    validate_lock_scope(site_cfg)
+                    write_site_config(target, site_cfg)
+                else:
+                    atomic_bytes(target, content)
+                return self.json_response(200, {"ok": True})
             except (ValueError, OSError) as error: return self.json_response(400, {"error": str(error)})
         if path == "/api/server-config":
             try:
-                parsed_config = json.loads(str(body.get("content", "")))
-                if not isinstance(parsed_config, dict): raise ValueError("Global configuration must be a JSON object")
+                parsed_config = compact_global(json.loads(str(body.get("content", ""))))
                 config_path = SERVER_ROOT / "config.json"; previous = config_path.read_bytes()
                 atomic_bytes(config_path, (json.dumps(parsed_config, indent=2) + "\n").encode())
                 try: load_server_config()
@@ -619,7 +645,10 @@ class Handler(SimpleHTTPRequestHandler):
                         cfg = read_json(config_file, {})
                         if type(body.get("public", False)) is not bool: raise ValueError("Invalid publication setting")
                         cfg["public"] = body.get("public", False)
-                        atomic_json(config_file, cfg, 0o600)
+                        if "password" in body: cfg["password"] = body["password"]
+                        cfg = compact_site(cfg)
+                        validate_lock_scope(cfg)
+                        write_site_config(config_file, cfg)
                         os.rename(temporary, destination)
                     finally:
                         if temporary.exists(): shutil.rmtree(temporary, ignore_errors=True)
