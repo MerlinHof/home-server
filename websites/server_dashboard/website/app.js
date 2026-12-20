@@ -1,6 +1,7 @@
 const $ = selector => document.querySelector(selector);
 const esc = value => String(value ?? "—").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const colors = {purple:"#8b6cf6",blue:"#4d8dff",green:"#22b783",amber:"#f2a33a",red:"#ef5b6c"};
+const palette = name => getComputedStyle(document.documentElement).getPropertyValue(`--${name}`).trim();
+const colors = Object.fromEntries(["purple","blue","green","amber","red"].map(key=>[key,`var(--${key})`]));
 const controlIcons={"Ⅱ":'<svg viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></svg>',"▶":'<svg viewBox="0 0 24 24"><path d="m8 5 11 7-11 7z"/></svg>',"↻":'<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 6M20 4v7h-7"/></svg>',"▣":'<svg viewBox="0 0 24 24"><path d="M3 7h7l2 2h9v10H3z"/></svg>',"⌫":'<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13M10 11v5M14 11v5"/></svg>',download:'<svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M5 20h14"/></svg>',edit:'<svg viewBox="0 0 24 24"><path d="m4 20 4-1 11-11-3-3L5 16zM14 7l3 3"/></svg>',file:'<svg viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6zM14 3v5h5"/></svg>',folder:'<svg viewBox="0 0 24 24"><path d="M3 7h7l2 2h9v10H3z"/></svg>'};
 const fmtBytes = value => { let n=Number(value||0); for(const unit of ["B","KB","MB","GB","TB"]){if(Math.abs(n)<1024)return `${n.toFixed(unit==="B"?0:1)} ${unit}`;n/=1024;}return `${n.toFixed(1)} PB`; };
 const fmtDuration = seconds => {const s=Math.max(0,Math.round(Number(seconds||0))),d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60),r=s%60;return `${d?d+"d ":""}${h?`${h}h `:""}${m?`${m}m `:""}${r}s`;};
@@ -14,16 +15,27 @@ let currentData={},historyData={},lastHistoryRender=0,errorRows=[],sessionData={
 function chart(id, series, options={}) {
   const canvas=$(id), empty=$(options.empty), rect=canvas.getBoundingClientRect();
   if(!rect.width||!rect.height)return;
-  const ratio=Math.min(window.devicePixelRatio||1,1.5),ctx=canvas.getContext("2d");
+  const chartName=canvas.closest("article")?.querySelector("h3")?.textContent || canvas.closest(".site-card")?.querySelector(".site-title b")?.textContent || "Historical metrics";
+  canvas.setAttribute("aria-label",chartName);
+  const ratio=Math.min(window.devicePixelRatio||1,2),ctx=canvas.getContext("2d");
   canvas.width=Math.round(rect.width*ratio);canvas.height=Math.round(rect.height*ratio);ctx.setTransform(ratio,0,0,ratio,0,0);
   const w=rect.width,h=rect.height,p={l:48,r:16,t:13,b:28},pw=w-p.l-p.r,ph=h-p.t-p.b;
-  const valid=series.map(s=>({...s,points:(s.points||[]).filter(x=>Number.isFinite(x.value)&&Number.isFinite(x.ts))})).filter(s=>s.points.length);
+  const valid=series.map(s=>({...s,color:s.color?.startsWith("var(--")?palette(s.color.slice(6,-1)):s.color,points:(s.points||[]).filter(x=>Number.isFinite(x.value)&&Number.isFinite(x.ts))})).filter(s=>s.points.length);
   ctx.clearRect(0,0,w,h);const style=getComputedStyle(document.documentElement),grid=style.getPropertyValue("--line"),muted=style.getPropertyValue("--muted");
   let all=valid.flatMap(s=>s.points),first=all.length?Math.min(...all.map(x=>x.ts)):0,last=all.length?Math.max(...all.map(x=>x.ts)):1;if(last<=first)last=first+1;
   let max=options.max??Math.max(1,...all.map(x=>x.value)),min=options.min??0;if(max<=min)max=min+1;
-  ctx.font="10px system-ui";ctx.textBaseline="middle";
+  ctx.font="11px system-ui";ctx.textBaseline="middle";
   for(let i=0;i<=4;i++){const y=p.t+ph*i/4,value=max-(max-min)*i/4;ctx.strokeStyle=grid;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(p.l,y);ctx.lineTo(w-p.r,y);ctx.stroke();ctx.fillStyle=muted;ctx.fillText(options.axis?options.axis(value):Math.round(value),3,y);}
-  if(!all.length){empty.hidden=false;canvas._chart=null;return;}empty.hidden=true;
+  if(!all.length){empty.hidden=false;canvas._chart=null;canvas.removeAttribute("tabindex");return;}empty.hidden=true;
+  canvas.tabIndex=0;
+  if(valid.length===1 && !valid[0].step && valid[0].points.length>1){
+    const row=valid[0], gradient=ctx.createLinearGradient(0,p.t,0,p.t+ph);
+    gradient.addColorStop(0,row.color+"30");gradient.addColorStop(1,row.color+"00");ctx.fillStyle=gradient;
+    ctx.beginPath();
+    row.points.forEach((point,index)=>{const x=p.l+pw*(point.ts-first)/(last-first),y=p.t+ph*(1-(point.value-min)/(max-min));index?ctx.lineTo(x,y):ctx.moveTo(x,y);});
+    const edge=point=>p.l+pw*(point.ts-first)/(last-first);
+    ctx.lineTo(edge(row.points.at(-1)),p.t+ph);ctx.lineTo(edge(row.points[0]),p.t+ph);ctx.closePath();ctx.fill();
+  }
   for(const s of valid){ctx.strokeStyle=s.color;ctx.lineWidth=s.width||2;ctx.globalAlpha=s.opacity??1;ctx.setLineDash(s.dashed?[7,6]:[]);ctx.lineJoin="round";ctx.lineCap="round";ctx.beginPath();let started=false,previousY=0;for(const point of s.points){const x=p.l+pw*(point.ts-first)/(last-first),y=p.t+ph*(1-(point.value-min)/(max-min));if(s.step&&started){ctx.lineTo(x,previousY);ctx.lineTo(x,y);}else if(started)ctx.lineTo(x,y);else ctx.moveTo(x,y);started=true;previousY=y;}ctx.stroke();ctx.setLineDash([]);ctx.globalAlpha=1;}
   ctx.fillStyle=muted;ctx.textBaseline="alphabetic";const leftLabel=new Date(first*1000).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}),rightLabel=new Date(last*1000).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});ctx.fillText(leftLabel,p.l,h-5);ctx.fillText(rightLabel,w-p.r-ctx.measureText(rightLabel).width,h-5);
   canvas.parentElement.querySelectorAll(".chart-hover-point,.chart-annotation").forEach(item=>item.remove());
@@ -31,7 +43,18 @@ function chart(id, series, options={}) {
   const dots=valid.map(s=>{const dot=document.createElement("i");dot.className="chart-hover-point";dot.style.setProperty("--series",s.color);canvas.parentElement.append(dot);return dot;});
   for(const [index,marker] of (options.markers||[]).entries()){if(marker.ts<first||marker.ts>last)continue;const badge=document.createElement("span"),value=Math.max(min,Math.min(max,marker.value??0)),x=p.l+pw*(marker.ts-first)/(last-first),y=p.t+ph*(1-(value-min)/(max-min));badge.className="chart-annotation";badge.textContent=marker.label;badge.style.left=`${x}px`;badge.style.top=`${Math.max(p.t+8,y-18-(marker.stack??index%3)*28)}px`;badge.title=marker.title||"Outage";canvas.parentElement.append(badge);}
   canvas._chart={series:valid,first,last,min,max,p,pw,ph,format:options.tooltip||((v)=>String(v)),cursor,dots};
-  if(!canvas._tooltipBound){canvas.addEventListener("pointermove",showTooltip);canvas.addEventListener("pointerleave",hideTooltip);canvas._tooltipBound=true;}
+  if(!canvas._tooltipBound){canvas.addEventListener("pointermove",showTooltip);canvas.addEventListener("pointerleave",hideTooltip);
+    canvas.addEventListener("blur",hideTooltip);
+    canvas.addEventListener("keydown",event=>{
+      const active=canvas._chart;
+      if(!active)return;
+      if(event.key==="Escape"){hideTooltip(event);return;}
+      if(!["ArrowLeft","ArrowRight","Home","End"].includes(event.key))return;
+      event.preventDefault();
+      const bounds=canvas.getBoundingClientRect(), delta=event.key==="ArrowLeft"?-.04:.04;
+      canvas._chartPosition=event.key==="Home"?0:event.key==="End"?1:Math.max(0,Math.min(1,(canvas._chartPosition??.5)+delta));
+      showTooltip({currentTarget:canvas,clientX:bounds.left+active.p.l+canvas._chartPosition*active.pw,clientY:bounds.top+16});
+    });canvas._tooltipBound=true;}
 }
 
 function showTooltip(event){const model=event.currentTarget._chart;if(!model)return;const rect=event.currentTarget.getBoundingClientRect(),x=Math.max(model.p.l,Math.min(model.p.l+model.pw,event.clientX-rect.left)),ts=model.first+(x-model.p.l)/model.pw*(model.last-model.first);let anchor=null,rows=[];model.series.forEach((s,index)=>{const point=s.points.reduce((best,p)=>!best||Math.abs(p.ts-ts)<Math.abs(best.ts-ts)?p:best,null);if(!point)return;if(!anchor||Math.abs(point.ts-ts)<Math.abs(anchor-ts))anchor=point.ts;rows.push({name:s.name,color:s.color,value:(s.format||model.format)(point.value),ts:point.ts});const dot=model.dots[index];dot.style.left=`${model.p.l+model.pw*(point.ts-model.first)/(model.last-model.first)}px`;dot.style.top=`${model.p.t+model.ph*(1-(point.value-model.min)/(model.max-model.min))}px`;dot.style.display="block";});if(!rows.length)return;model.cursor.style.left=`${x}px`;event.currentTarget.parentElement.classList.add("cursor-active");const tooltip=$("#chart-tooltip");tooltip.innerHTML=`<b>${new Date(anchor*1000).toLocaleString()}</b>${rows.map(r=>`<span><label><i style="--series:${r.color}"></i>${esc(r.name)}</label><strong>${esc(r.value)}</strong></span>`).join("")}`;tooltip.style.display="block";const left=Math.max(8,Math.min(window.innerWidth-tooltip.offsetWidth-10,event.clientX+14)),top=Math.max(8,event.clientY-tooltip.offsetHeight-12);tooltip.style.left=`${left}px`;tooltip.style.top=`${top}px`;}
@@ -117,7 +140,7 @@ function renderLive(current){
   renderAlerts(current.alerts||[]);
   renderServerRelease(current);
   $("#host-label").textContent=system.hostname||"Server Observatory";
-  $("#rail-status").textContent=(current.alerts||[]).length?"Needs attention":"Systems operational";
+  $("#rail-status").textContent=(current.alerts||[]).length?"Needs attention":"Systems operational";$(".rail-footer").classList.toggle("attention",!!current.alerts?.length);
   $("#updated").textContent=`Updated ${new Date(current.updated_at).toLocaleString()} · live snapshot every ${current.server_settings?.snapshot_seconds||5} seconds`;
   $("#overview-kpis").innerHTML=[
     ["Supervised processes",`${running} / ${processes.length}`,running===processes.length?"All running":"Attention required","green",processes.length?running/processes.length*100:0],
@@ -212,8 +235,8 @@ function renderErrors(){const query=$("#error-search").value.toLowerCase(),statu
 
 async function load(forceHistory=false){if(!sessionData.authenticated)return;try{const response=await fetch(`/api/dashboard?hours=${$("#range").value}`,{cache:"no-store"});if(response.status===401){showLogin();return;}if(!response.ok)throw new Error(`HTTP ${response.status}`);const payload=await response.json();currentData=payload.current||{};historyData=payload.history||{};renderLive(currentData);if(forceHistory||Date.now()-lastHistoryRender>14000){renderHistory(currentData,historyData);lastHistoryRender=Date.now();}}catch(error){$("#alerts").innerHTML='<div class="health-banner critical"><b>Monitoring connection lost.</b><span>The page will retry automatically.</span></div>';}}
 
-function showLogin(){sessionData={authenticated:false,csrf:null};document.querySelectorAll(".modal").forEach(m=>m.hidden=true);$("#login-screen").hidden=false;$("#login-password").value="";}
-function toast(message,error=false){const host=$("#toast");host.textContent=message;host.className=`toast${error?" error":""}`;host.hidden=false;setTimeout(()=>host.hidden=true,4000);}
+function showLogin(){sessionData={authenticated:false,csrf:null};document.querySelectorAll(".modal").forEach(m=>m.hidden=true);$("#login-screen").hidden=false;$(".shell").inert=true;$("#login-password").value="";}
+function toast(message,error=false){const host=$("#toast");clearTimeout(host._timeout);host.textContent=message;host.className=`toast${error?" error":""}`;host.hidden=false;host._timeout=setTimeout(()=>host.hidden=true,4000);}
 function confirmControl(title,message){return new Promise(resolve=>{if(confirmAction)confirmAction(false);confirmAction=resolve;$("#confirm-title").textContent=title;$("#confirm-message").textContent=message;$("#confirm-dialog").hidden=false;$("#confirm-cancel").focus();});}
 async function postControl(path,body={}){const response=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":sessionData.csrf},body:JSON.stringify(body)});const payload=await response.json();if(response.status===401)showLogin();if(!response.ok)throw new Error(payload.error||`HTTP ${response.status}`);return payload;}
 async function getJson(path){const response=await fetch(path,{cache:"no-store"}),payload=await response.json();if(response.status===401)showLogin();if(!response.ok)throw new Error(payload.error||`HTTP ${response.status}`);return payload;}
@@ -225,7 +248,7 @@ $("#range").addEventListener("change",()=>load(true));$("#availability-filter").
 document.addEventListener("click",async event=>{const fileButton=event.target.closest("[data-files]");if(fileButton)return openFiles(fileButton.dataset.files);const removeSite=event.target.closest("[data-delete-site]");if(removeSite){deleteSite=removeSite.dataset.deleteSite;const site=currentData.websites?.[deleteSite]||currentData.deployments?.["site-"+deleteSite]||{};$("#site-delete-domain").textContent=site.domain||deleteSite;$("#site-delete-required").textContent=deleteSite;$("#site-delete-confirmation").value="";$("#site-delete-error").textContent="";$("#site-delete-dialog").hidden=false;$("#site-delete-confirmation").focus();return;}const button=event.target.closest(".service-row [data-action]");if(!button)return;const {site,service,action}=button.dataset;if(service){const approved=await confirmControl(`Restart ${service}?`,"This system service will be briefly unavailable.");if(!approved)return;try{await postControl("/api/service-control",{service,action});toast(`${service}: restart requested`);setTimeout(()=>load(true),2500);}catch(error){toast(error.message,true);}return;}const domain=currentData.websites?.[site]?.domain||site,label=action==="pause"?"Pause website?":action==="resume"?"Resume website?":"Restart backend?",message=action==="pause"?`${domain} will immediately stop serving on the LAN and internet until resumed.`:action==="resume"?`${domain} will start serving again.`:`The Python process for ${domain} will restart. A very short interruption is expected.`,approved=await confirmControl(label,message);if(!approved)return;try{await postControl("/api/site-control",{site,action});toast(`${domain}: ${action} requested`);setTimeout(()=>load(true),1800);}catch(error){toast(error.message,true);}});
 document.addEventListener("click",async event=>{const button=event.target.closest("[data-server-action]");if(!button)return;const approved=await confirmControl("Refresh update information?","The cached Ubuntu package update list will be checked again.");if(!approved)return;try{await postControl("/api/server-control",{action:"refresh_updates"});toast("Update check requested");setTimeout(()=>load(true),1800);}catch(error){toast(error.message,true);}});
 $("#confirm-cancel").addEventListener("click",()=>{$("#confirm-dialog").hidden=true;confirmAction?.(false);confirmAction=null;});$("#confirm-accept").addEventListener("click",()=>{$("#confirm-dialog").hidden=true;confirmAction?.(true);confirmAction=null;});
-$("#login-form").addEventListener("submit",async event=>{event.preventDefault();$("#login-error").textContent="";try{const response=await fetch("/api/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:$("#login-password").value})}),payload=await response.json();if(!response.ok)throw new Error(payload.error||"Login failed");sessionData=payload;$("#login-password").value="";$("#login-screen").hidden=true;await load(true);}catch(error){$("#login-error").textContent=error.message;}});
+$("#login-form").addEventListener("submit",async event=>{event.preventDefault();$("#login-error").textContent="";try{const response=await fetch("/api/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:$("#login-password").value})}),payload=await response.json();if(!response.ok)throw new Error(payload.error||"Login failed");sessionData=payload;$("#login-password").value="";$("#login-screen").hidden=true;$(".shell").inert=false;await load(true);}catch(error){$("#login-error").textContent=error.message;}});
 $("#change-password").addEventListener("click",()=>{$("#password-form").reset();$("#password-error").textContent="";$("#password-dialog").hidden=false;$("#current-password").focus();});$("#password-cancel").addEventListener("click",()=>$("#password-dialog").hidden=true);$("#password-form").addEventListener("submit",async event=>{event.preventDefault();$("#password-error").textContent="";try{await postControl("/api/change-password",{current_password:$("#current-password").value,new_password:$("#new-password").value,confirm_password:$("#repeat-password").value});$("#password-dialog").hidden=true;toast("Observatory password changed");}catch(error){$("#password-error").textContent=error.message;}});
 $("#files-close").addEventListener("click",()=>$("#files-dialog").hidden=true);$("#files-up").addEventListener("click",()=>{filePath=filePath.split("/").slice(0,-1).join("/");loadFiles();});$("#files-breadcrumbs").addEventListener("click",event=>{const button=event.target.closest("[data-path]");if(button){filePath=button.dataset.path;loadFiles();}});
 $("#file-list").addEventListener("click",async event=>{const rename=event.target.closest("[data-file-rename]");if(rename){const newName=prompt("New file or folder name",rename.dataset.fileName);if(!newName||newName===rename.dataset.fileName)return;const approved=await confirmControl("Rename item?",`${rename.dataset.fileRename} will be renamed to ${newName}.`);if(!approved)return;try{await postControl("/api/file-rename",{site:fileSite,path:rename.dataset.fileRename,name:newName});toast("Renamed");await loadFiles();}catch(error){toast(error.message,true);}return;}const open=event.target.closest("[data-file-path]"),download=event.target.closest("[data-file-download]"),remove=event.target.closest("[data-file-delete]");if(download)return downloadUrl(`/api/file-download?site=${encodeURIComponent(fileSite)}&path=${encodeURIComponent(download.dataset.fileDownload)}`);if(remove){const approved=await confirmControl("Delete file or folder?",`${remove.dataset.fileDelete} will be permanently removed. This cannot be undone.`);if(!approved)return;try{await postControl("/api/file-delete",{site:fileSite,path:remove.dataset.fileDelete});toast("Deleted");await loadFiles();}catch(error){toast(error.message,true);}return;}if(!open)return;if(open.dataset.fileType==="folder"){filePath=open.dataset.filePath;return loadFiles();}try{const data=await getJson(`/api/file?site=${encodeURIComponent(fileSite)}&path=${encodeURIComponent(open.dataset.filePath)}`);editorPath=data.path;$("#editor-title").textContent=data.path;$("#editor-content").value=data.content;$("#editor-dialog").hidden=false;}catch(error){toast(`${error.message}. Use Download for binary or large files.`,true);}});
@@ -238,16 +261,23 @@ function updateSiteForm(){const type=$("#site-type").value,github=type==="github
 $("#create-site").addEventListener("click",()=>{$("#site-form").reset();updateSiteForm();$("#site-error").textContent="";$("#site-dialog").hidden=false;$("#site-name").focus();});$("#site-cancel").addEventListener("click",()=>$("#site-dialog").hidden=true);$("#site-close").addEventListener("click",()=>$("#site-dialog").hidden=true);$("#site-type").addEventListener("change",updateSiteForm);$("#github-transport").addEventListener("change",updateSiteForm);$("#github-runtime").addEventListener("change",()=>{$("#github-entry").value=$("#github-runtime").value==="python"?"server.py":".";updateSiteForm();});
 $("#site-form").addEventListener("submit",async event=>{event.preventDefault();const type=$("#site-type").value,runtime=$("#github-runtime").value,payload={name:$("#site-name").value,domain:$("#site-domain").value,type,upstream:$("#site-upstream").value,public:$("#site-public").checked};if(type==="github"){payload.runtime=runtime;payload.root=$("#github-entry").value;payload.entrypoint=$("#github-entry").value;payload.github={repository:$("#github-repo").value.trim(),source:$("#github-source").value.trim()||".",transport:$("#github-transport").value,identity:$("#github-transport").value==="ssh"?$("#github-identity").value.trim():"",auto_update:$("#github-auto").checked,preserve:$("#github-preserve").value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean),interval_seconds:300};}const approved=await confirmControl("Create new website?",(type==="github"?"Only deploy code you trust. ":"")+(payload.public?"This domain will be published through HTTPS once the site and DNS are ready.":"The new website starts unpublished."));if(!approved)return;try{const result=await postControl("/api/site-create",payload);$("#site-dialog").hidden=true;toast(result.port?`Website created · LAN port ${result.port}`:"Website created");await load(true);activateTab("websites");}catch(error){$("#site-error").textContent=error.message;}});
 $("#site-delete-cancel").addEventListener("click",()=>$("#site-delete-dialog").hidden=true);$("#site-delete-form").addEventListener("submit",async event=>{event.preventDefault();const confirmation=$("#site-delete-confirmation").value;if(confirmation!==deleteSite){$("#site-delete-error").textContent="The website folder name does not match.";return;}const domain=currentData.websites?.[deleteSite]?.domain||deleteSite,approved=await confirmControl("Final confirmation",`Remove ${domain} from service and move its entire folder to quarantine?`);if(!approved)return;try{const result=await postControl("/api/site-delete",{site:deleteSite,confirmation});$("#site-delete-dialog").hidden=true;toast(`${domain} removed. Recovery folder: ${result.quarantine}`);setTimeout(()=>load(true),1500);}catch(error){$("#site-delete-error").textContent=error.message;}});
-const observer=new IntersectionObserver(entries=>{for(const entry of entries)if(entry.isIntersecting){document.querySelectorAll(".sidebar nav a").forEach(a=>a.classList.toggle("active",a.getAttribute("href")==`#${entry.target.id}`));}},{rootMargin:"-20% 0px -70%",threshold:0});document.querySelectorAll(".dashboard-section").forEach(section=>observer.observe(section));
+
 let resizeTimer;window.addEventListener("resize",()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>renderHistory(currentData,historyData),150)});window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>renderHistory(currentData,historyData));
 async function tick(){await load();setTimeout(tick,(currentData.server_settings?.snapshot_seconds||5)*1000)}
-async function boot(){try{const response=await fetch("/api/session",{cache:"no-store"}),session=await response.json();sessionData=session;if(session.authenticated){$("#login-screen").hidden=true;await load(true);}else {showLogin();if(session.trusted_transport===false)$("#login-error").textContent="Use HTTPS or this computer’s localhost to sign in.";}}catch(error){$("#login-error").textContent="Could not contact the Observatory service.";}setTimeout(tick,5000);}boot();
+async function boot(){try{const response=await fetch("/api/session",{cache:"no-store"}),session=await response.json();sessionData=session;if(session.authenticated){$("#login-screen").hidden=true;$(".shell").inert=false;await load(true);}else {showLogin();if(session.trusted_transport===false)$("#login-error").textContent="Use HTTPS or this computer’s localhost to sign in.";}}catch(error){$("#login-error").textContent="Could not contact the Observatory service.";}setTimeout(tick,5000);}boot();
 async function droppedEntries(dataTransfer){const records=[];const walk=entry=>new Promise((resolve,reject)=>{if(entry.isFile)entry.file(file=>{records.push({file,relative:entry.fullPath.replace(/^\//,"")});resolve();},reject);else{const reader=entry.createReader(),children=[];const read=()=>reader.readEntries(async batch=>{if(!batch.length){for(const child of children)await walk(child);resolve();return;}children.push(...batch);read();},reject);read();}});for(const item of dataTransfer.items||[]){const entry=item.webkitGetAsEntry?.();if(entry)await walk(entry);else{const file=item.getAsFile?.();if(file)records.push({file,relative:file.name});}}return records;}
 async function uploadDropped(records){if(!records.length)return;const total=records.reduce((sum,item)=>sum+item.file.size,0),approved=await confirmControl("Upload items?",`Upload ${records.length} files (${fmtBytes(total)}) into ${filePath||fileSite}? Folder structure will be preserved.`);if(!approved)return;const panel=$("#upload-progress"),meter=$("#upload-meter"),detail=$("#upload-detail");panel.hidden=false;meter.max=records.length;meter.value=0;try{const authorization=await postControl("/api/upload-authorize",{site:fileSite,path:filePath});for(let index=0;index<records.length;index++){const {file,relative}=records[index];if(file.size>authorization.max_file_bytes)throw new Error(`${relative} exceeds the per-file upload limit`);$("#upload-title").textContent=`Uploading ${index+1} of ${records.length}`;detail.textContent=`${relative} · ${fmtBytes(file.size)}`;const response=await fetch(`/api/file-upload?token=${encodeURIComponent(authorization.token)}&path=${encodeURIComponent(relative)}`,{method:"PUT",headers:{"Content-Type":"application/octet-stream","X-CSRF-Token":sessionData.csrf},body:file}),result=await response.json();if(!response.ok)throw new Error(`${relative}: ${result.error||`HTTP ${response.status}`}`);meter.value=index+1;}toast("Upload completed");await loadFiles();}catch(error){toast(error.message,true);}finally{setTimeout(()=>panel.hidden=true,1200);}}
 const fileManager=$(".file-manager");fileManager.addEventListener("dragover",event=>{event.preventDefault();fileManager.classList.add("drop-ready");});fileManager.addEventListener("dragleave",event=>{if(!fileManager.contains(event.relatedTarget))fileManager.classList.remove("drop-ready");});fileManager.addEventListener("drop",async event=>{event.preventDefault();fileManager.classList.remove("drop-ready");await uploadDropped(await droppedEntries(event.dataTransfer));});
 const globalHealth=$("#global-health"),alertsHost=$("#alerts");if(globalHealth&&alertsHost)globalHealth.append(alertsHost);
 const serverPanels=$("#server-panels"),systemSection=$("#system"),coreServices=$("#system-service-list")?.closest(".service-group"),configPanel=$("#edit-server-config")?.closest(".panel");if(serverPanels){if(configPanel)serverPanels.append(configPanel);if(coreServices)serverPanels.append(coreServices);if(systemSection)for(const child of [...systemSection.children])if(!child.classList.contains("section-title"))serverPanels.append(child);}systemSection?.remove();
-function activateTab(name,updateHash=true){if(name==="deployments")name="websites";const requested=document.getElementById(name),selected=requested?.classList.contains("dashboard-section")?requested:document.getElementById("overview");$("#page-title").textContent=document.querySelector(`.tab-bar [data-tab="${selected.id}"] span`)?.textContent||"Overview";document.querySelectorAll(".dashboard-section").forEach(section=>section.hidden=section!==selected);document.querySelectorAll(".tab-bar [data-tab]").forEach(button=>{const active=button.dataset.tab===selected.id;button.classList.toggle("active",active);button.setAttribute("aria-selected",String(active));});if(updateHash)history.replaceState(null,"",`#${selected.id}`);if(selected.id==="websites")loadFavicons($("#website-service-list"));document.documentElement.scrollTop=0;document.body.scrollTop=0;setTimeout(()=>{if(historyData.range)renderHistory(currentData,historyData);},0);}
+function activateTab(name,updateHash=true){if(name==="deployments")name="websites";const requested=document.getElementById(name),selected=requested?.classList.contains("dashboard-section")?requested:document.getElementById("overview");$("#page-title").textContent=document.querySelector(`.tab-bar [data-tab="${selected.id}"] span`)?.textContent||"Overview";document.querySelectorAll(".dashboard-section").forEach(section=>section.hidden=section!==selected);document.querySelectorAll(".tab-bar [data-tab]").forEach(button=>{const active=button.dataset.tab===selected.id;button.classList.toggle("active",active);if(active){
+    button.setAttribute("aria-current","page");
+    const rail=button.parentElement;
+    if(rail.scrollWidth>rail.clientWidth){
+      const start=button.getBoundingClientRect().left-rail.getBoundingClientRect().left+rail.scrollLeft;
+      rail.scrollLeft=Math.max(0,start-(rail.clientWidth-button.offsetWidth)/2);
+    }
+  }else button.removeAttribute("aria-current");});if(updateHash)history.replaceState(null,"",`#${selected.id}`);if(selected.id==="websites")loadFavicons($("#website-service-list"));document.documentElement.scrollTop=0;document.body.scrollTop=0;setTimeout(()=>{if(historyData.range)renderHistory(currentData,historyData);},0);}
 $(".tab-bar").addEventListener("click",event=>{const button=event.target.closest("[data-tab]");if(button)activateTab(button.dataset.tab);});
 activateTab(location.hash.slice(1)||"overview",false);
 
@@ -255,3 +285,87 @@ $(".control-brand").addEventListener("click",event=>{event.preventDefault();acti
 document.addEventListener("click",async event=>{const check=event.target.closest("[data-deploy-check]"),apply=event.target.closest("[data-deploy-apply]");if(!check&&!apply)return;const button=check||apply,target=check?button.dataset.deployCheck:button.dataset.deployApply;if(apply&&!await confirmControl(target==="server"?"Update Observatory?":"Deploy revision?",target==="server"?"The server platform will restart briefly. Hosted websites and configuration will be preserved.":`Deploy revision ${button.dataset.revision.slice(0,8)}? Protected files stay untouched.`))return;button.disabled=true;try{await postControl("/api/deployment",{target,action:check?"check":"deploy",revision:button.dataset.revision});toast(check?"Update check queued":"Deployment queued");setTimeout(()=>load(true),2500);}catch(error){toast(error.message,true);}finally{button.disabled=false;}});
 
 document.addEventListener("click",async event=>{const button=event.target.closest("[data-deploy-policy]");if(!button)return;event.preventDefault();const target=button.dataset.deployPolicy,enabled=button.dataset.enable==="true";const message=enabled?(target==="server"?"Future main-branch changes will update and restart Observatory automatically. Only enable this for tested releases.":"New main-branch revisions will be deployed without further confirmation."):"New revisions will wait for your approval.";if(!await confirmControl(enabled?"Enable automatic updates?":"Switch to manual updates?",message))return;button.disabled=true;try{await postControl("/api/deployment-policy",{target,auto_update:enabled});toast(enabled?"Automatic updates enabled":"Manual updates enabled");await load(true);}catch(error){toast(error.message,true);}finally{button.disabled=false;}});
+
+// Keep keyboard interaction inside the topmost dialog, including nested confirmations.
+const overlays = [...document.querySelectorAll(".modal,.login-screen")];
+const dialogCloseIds = {
+  "confirm-dialog":"confirm-cancel","password-dialog":"password-cancel",
+  "files-dialog":"files-close","editor-dialog":"editor-close","site-dialog":"site-cancel",
+  "site-delete-dialog":"site-delete-cancel","server-config-dialog":"server-config-cancel"
+};
+let topOverlay = null;
+let lastActionControl = null;
+document.addEventListener("pointerdown",event=>{
+  const control=event.target.closest?.("button,a[href],input,select,textarea");
+  if(control && !control.disabled)lastActionControl=control;
+},true);
+document.addEventListener("keydown",event=>{
+  if((event.key==="Enter"||event.key===" ")&&document.activeElement?.matches("button,a[href]")){
+    lastActionControl=document.activeElement;
+  }
+},true);
+const focusReturn = new WeakMap();
+const visibleControls = overlay => [...overlay.querySelectorAll(
+  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex="0"]'
+)].filter(node=>node.getClientRects().length && !node.closest("[hidden]"));
+function syncOverlays(){
+  const visible = overlays.filter(node=>!node.hidden);
+  const z = node => Number(getComputedStyle(node).zIndex)||0;
+  const next = visible.sort((a,b)=>z(a)-z(b)).at(-1)||null;
+  $(".shell").inert = !!next;
+  for(const node of overlays)node.inert=!!next&&node!==next;
+  if(next===topOverlay)return;
+  const previous = topOverlay;
+  const returning = previous?.hidden ? focusReturn.get(previous) : null;
+  if(next && !focusReturn.has(next)){
+    const active=document.activeElement;
+    const relevant=node=>node?.isConnected && (previous ? previous.contains(node) : $(".shell").contains(node));
+    focusReturn.set(next,relevant(active)?active:relevant(lastActionControl)?lastActionControl:null);
+  }
+  if(previous?.hidden)focusReturn.delete(previous);
+  topOverlay=next;
+  if(returning?.isConnected && (!next||next.contains(returning)))returning.focus({preventScroll:true});
+  if(next && !next.contains(document.activeElement)){
+    (next.querySelector("[autofocus]")||visibleControls(next)[0])?.focus({preventScroll:true});
+  }
+}
+const overlayObserver=new MutationObserver(syncOverlays);
+for(const node of overlays)overlayObserver.observe(node,{attributeFilter:["hidden"]});
+syncOverlays();
+document.addEventListener("keydown",event=>{
+  if(!topOverlay)return;
+  if(event.key==="Escape"){
+    const id=dialogCloseIds[topOverlay.id];
+    if(id){event.preventDefault();document.getElementById(id)?.click();}
+  }
+  if(event.key!=="Tab")return;
+  const controls=visibleControls(topOverlay), first=controls[0], last=controls.at(-1);
+  if(!first){event.preventDefault();return;}
+  if(event.shiftKey && (document.activeElement===first||!topOverlay.contains(document.activeElement))){
+    event.preventDefault();last.focus();
+  }else if(!event.shiftKey && (document.activeElement===last||!topOverlay.contains(document.activeElement))){
+    event.preventDefault();first.focus();
+  }
+});
+const controlTooltip=document.createElement("div");
+controlTooltip.className="control-tooltip";
+controlTooltip.setAttribute("aria-hidden","true");
+document.body.append(controlTooltip);
+let tipAnchor=null;
+function hideControlTip(){controlTooltip.style.display="none";tipAnchor=null;}
+function showControlTip(event){
+  const button=event.target.closest?.("[data-tip]:not(:disabled)");
+  if(!button || event.pointerType==="touch")return;
+  tipAnchor=button;
+  controlTooltip.textContent=button.dataset.tip;
+  controlTooltip.style.display="block";
+  const rect=button.getBoundingClientRect(), width=controlTooltip.offsetWidth, height=controlTooltip.offsetHeight;
+  controlTooltip.style.left=`${Math.max(8,Math.min(innerWidth-width-8,rect.left+(rect.width-width)/2))}px`;
+  controlTooltip.style.top=`${Math.max(8,rect.bottom+height+7<innerHeight?rect.bottom+6:rect.top-height-6)}px`;
+}
+for(const type of ["pointerover","focusin"])document.addEventListener(type,showControlTip);
+for(const type of ["pointerout","focusout"])document.addEventListener(type,event=>{
+  if(tipAnchor?.contains(event.target)&&!tipAnchor.contains(event.relatedTarget))hideControlTip();
+});
+for(const type of ["scroll","resize"])window.addEventListener(type,hideControlTip,{passive:true,capture:true});
+document.addEventListener("click",hideControlTip);
