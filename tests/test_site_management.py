@@ -3,13 +3,13 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import server_manager as manager
 from support.deployments import DeploymentService, fetch_snapshot, github_config
 from support.site_config import compact_site
 from support.site_icons import discover, public_ip
-from support.site_lock import normalize_password, safe_next
+from support.site_lock import LockHandler, normalize_password, safe_next
 from test_dashboard_security import module as dashboard
 
 
@@ -60,6 +60,15 @@ class SiteManagementTests(unittest.TestCase):
         self.assertNotEqual(compact_site(raw), saved)
         with self.assertRaises(ValueError):
             manager.validate_lock_scope(saved)
+
+    def test_login_form_retains_same_origin_post_header(self):
+        handler = object.__new__(LockHandler)
+        handler.command = "GET"
+        for name in ("send_response", "send_header", "end_headers", "wfile"):
+            setattr(handler, name, MagicMock())
+        handler.page("example.com", "/")
+        handler.send_header.assert_any_call("Referrer-Policy", "same-origin")
+        self.assertIn(b'method="post"', handler.wfile.write.call_args.args[0])
 
     def test_redirect_is_local(self):
         for value in ("//other.test", "/\\other.test", "/.observatory-lock/login", "/x\ny"):
