@@ -46,6 +46,11 @@ class SiteManagementTests(unittest.TestCase):
                     self.assertNotIn("static", manager.load_sites(compact=True))
                 self.assertEqual(config.read_text(), invalid)
 
+    def test_short_password_is_accepted_but_empty_is_not(self):
+        self.assertIn("password_hash", normalize_password({"enabled": True, "password": "x"}))
+        with self.assertRaises(ValueError):
+            normalize_password({"enabled": True, "password": ""})
+
     def test_hash_replaces_plaintext_and_requires_https_routing(self):
         raw = {"type": "static", "password": {"enabled": True, "password": "a test password", "remember": True}}
         saved = compact_site(raw)

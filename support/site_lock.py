@@ -35,8 +35,8 @@ def normalize_password(value):
     if not enabled: return {}
     plaintext, stored = value.get("password", ""), value.get("password_hash", "")
     if plaintext:
-        if not isinstance(plaintext, str) or not 12 <= len(plaintext) <= 256:
-            raise ValueError("Use a site password of 12–256 characters")
+        if not isinstance(plaintext, str) or not 1 <= len(plaintext) <= 256:
+            raise ValueError("Use a non-empty site password of up to 256 characters")
         salt = secrets.token_bytes(16)
         stored = f"pbkdf2_sha256${ROUNDS}${salt.hex()}${password_digest(plaintext, salt)}"
     if not isinstance(stored, str) or not HASH_RE.fullmatch(stored):
@@ -181,7 +181,7 @@ class LockHandler(BaseHTTPRequestHandler):
         if not self.server.allow_attempt(site, self.headers.get("X-Observatory-Client", "")):
             return self.page(host, destination, 429, "Too many attempts. Try again in five minutes.")
         salt, expected = HASH_RE.fullmatch(cfg["password_hash"]).groups()
-        if not 12 <= len(candidate) <= 256 or not hmac.compare_digest(password_digest(candidate, bytes.fromhex(salt)), expected):
+        if not 1 <= len(candidate) <= 256 or not hmac.compare_digest(password_digest(candidate, bytes.fromhex(salt)), expected):
             return self.page(host, destination, 401, "That password didn’t match.")
         ttl = REMEMBER_TTL if cfg.get("remember") else SESSION_TTL
         payload = f"{int(time.time()) + ttl}.{secrets.token_hex(16)}"
