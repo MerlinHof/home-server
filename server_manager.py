@@ -415,6 +415,9 @@ def make_caddyfile(sites: dict[str, dict[str, Any]], *, validation: bool = False
                       "\t\t}",
                       '\t\trequest_header Cookie "^__Host-observatory-site=[^;]*(;[ ]*)?" ""',
                       '\t\trequest_header Cookie ";[ ]*__Host-observatory-site=[^;]*" ""']
+            if not cfg["password"].get("remember"):
+                # The browser must contact the lock on each new document load.
+                lines += ['\t\theader >Cache-Control "private, no-store"']
         app_start = len(lines)
 
         if "github" in cfg and cfg["type"] in {"static", "php"}:

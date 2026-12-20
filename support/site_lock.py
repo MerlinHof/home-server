@@ -11,7 +11,7 @@ import re
 import secrets
 import threading
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 PORT = 9077
 PREFIX = "/.observatory-lock"
@@ -19,6 +19,8 @@ COOKIE = "__Host-observatory-site"
 ROUNDS = 600_000
 SESSION_TTL = 12 * 3600
 REMEMBER_TTL = 30 * 86400
+PAGE_GRANTS_MAX = 4096
+PAGE_REDIRECT_TTL = 60
 HASH_RE = re.compile(r"pbkdf2_sha256\$600000\$([0-9a-f]{32})\$([0-9a-f]{64})")
 
 
@@ -58,6 +60,7 @@ class LockServer(HTTPServer):
         self.sites = {}
         self.key = key if key is not None else secrets.token_bytes(32)
         self.attempts = {}
+        self.page_grants = {}
         self.guard = threading.Lock()
         self.slots = threading.BoundedSemaphore(16)
         self.workers = ThreadPoolExecutor(max_workers=16, thread_name_prefix="site-lock")
@@ -83,6 +86,31 @@ class LockServer(HTTPServer):
     def update(self, sites):
         self.sites = {name: (frozenset([cfg["_domain"], *cfg["_aliases"]]), cfg["password"])
                       for name, cfg in sites.items() if cfg.get("password")}
+
+    def issue_page_grant(self, token, destination, expires):
+        now = time.time()
+        with self.guard:
+            self.page_grants = {
+                k: v for k, v in self.page_grants.items()
+                if (v[1] if v[3] else v[2]) > now
+            }
+            if len(self.page_grants) >= PAGE_GRANTS_MAX:
+                return False
+            self.page_grants[token] = (destination, expires, now + PAGE_REDIRECT_TTL, False)
+            return True
+
+    def use_page_grant(self, token, destination, navigation, method):
+        now = time.time()
+        with self.guard:
+            grant = self.page_grants.get(token)
+            if not grant or grant[1] <= now:
+                return False
+            if grant[3]:
+                return not navigation
+            if not navigation or method != "GET" or grant[0] != destination or grant[2] <= now:
+                return False
+            self.page_grants[token] = (*grant[:3], True)
+            return True
 
     def allow_attempt(self, site, address):
         now = time.monotonic()
@@ -130,15 +158,26 @@ class LockHandler(BaseHTTPRequestHandler):
         site, host, cfg = context
         return hmac.digest(self.server.key, f"obs-site-v1:{site}:{host}:{cfg['password_hash']}:{bool(cfg.get('remember'))}:{payload}".encode(), "sha256").hex()
 
-    def authenticated(self, context):
+    def session_token(self, context):
         jar = SimpleCookie()
         try: jar.load(self.headers.get("Cookie", ""))
-        except (ValueError, KeyError): return False
+        except (ValueError, KeyError): return None
         value = jar.get(COOKIE)
-        if not value: return False
+        if not value: return None
         match = re.fullmatch(r"(\d{1,12}\.[0-9a-f]{32})\.([0-9a-f]{64})", value.value)
-        return bool(match and int(match[1].split(".")[0]) > time.time()
-                    and hmac.compare_digest(self.signature(context, match[1]), match[2]))
+        if (match and int(match[1].split(".")[0]) > time.time()
+                and hmac.compare_digest(self.signature(context, match[1]), match[2])):
+            return value.value
+        return None
+
+    def is_navigation(self, method):
+        mode = self.headers.get("Sec-Fetch-Mode", "").lower()
+        if mode:
+            return mode == "navigate"
+        dest = self.headers.get("Sec-Fetch-Dest", "").lower()
+        if dest:
+            return dest in {"document", "frame", "iframe"}
+        return method in {"GET", "HEAD"} and "text/html" in self.headers.get("Accept", "")
 
     def page(self, host, destination, status=200, error=""):
         self.reply(status, f"""<!doctype html><html lang="en"><meta charset="utf-8">
@@ -154,16 +193,20 @@ class LockHandler(BaseHTTPRequestHandler):
         context = self.context()
         if not context: return self.reply(403)
         path = urlsplit(self.path)
+        remember = bool(context[2].get("remember"))
+        token = self.session_token(context)
         if path.path == PREFIX + "/verify":
-            if self.authenticated(context): return self.reply(204)
             original = safe_next(self.headers.get("X-Forwarded-Uri", "/"))
-            if self.headers.get("X-Forwarded-Method") == "GET" and "text/html" in self.headers.get("Accept", ""):
-                from urllib.parse import urlencode
+            method = self.headers.get("X-Forwarded-Method", "")
+            navigation = self.is_navigation(method)
+            if token and (remember or self.server.use_page_grant(token, original, navigation, method)):
+                return self.reply(204)
+            if method == "GET" and navigation:
                 return self.reply(303, Location=PREFIX + "/login?" + urlencode({"next": original}))
             return self.reply(401)
         if path.path != PREFIX + "/login": return self.reply(404)
         destination = safe_next(parse_qs(path.query).get("next", ["/"])[0])
-        if self.authenticated(context): return self.reply(303, Location=destination)
+        if remember and token: return self.reply(303, Location=destination)
         self.page(context[1], destination)
 
     def do_POST(self):
@@ -184,8 +227,13 @@ class LockHandler(BaseHTTPRequestHandler):
         salt, expected = HASH_RE.fullmatch(cfg["password_hash"]).groups()
         if not 1 <= len(candidate) <= 256 or not hmac.compare_digest(password_digest(candidate, bytes.fromhex(salt)), expected):
             return self.page(host, destination, 401, "That password didn’t match.")
-        ttl = REMEMBER_TTL if cfg.get("remember") else SESSION_TTL
-        payload = f"{int(time.time()) + ttl}.{secrets.token_hex(16)}"
-        cookie = f"{COOKIE}={payload}.{self.signature(context, payload)}; Path=/; Secure; HttpOnly; SameSite=Lax"
-        if cfg.get("remember"): cookie += f"; Max-Age={ttl}"
+        remember = bool(cfg.get("remember"))
+        ttl = REMEMBER_TTL if remember else SESSION_TTL
+        expires = int(time.time()) + ttl
+        payload = f"{expires}.{secrets.token_hex(16)}"
+        token = f"{payload}.{self.signature(context, payload)}"
+        if not remember and not self.server.issue_page_grant(token, destination, expires):
+            return self.page(host, destination, 503, "Too many active sessions. Please try again later.")
+        cookie = f"{COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Lax"
+        if remember: cookie += f"; Max-Age={ttl}"
         self.reply(303, Location=destination, Set_Cookie=cookie)

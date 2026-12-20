@@ -9,7 +9,7 @@ import server_manager as manager
 from support.deployments import DeploymentService, fetch_snapshot, github_config
 from support.site_config import compact_site
 from support.site_icons import discover, public_ip
-from support.site_lock import LockHandler, normalize_password, safe_next
+from support.site_lock import LockHandler, LockServer, normalize_password, safe_next
 from test_dashboard_security import module as dashboard
 
 
@@ -76,13 +76,32 @@ class SiteManagementTests(unittest.TestCase):
         handler.context = MagicMock(return_value=("demo", "example.com", {}))
         handler.headers = {}
         handler.reply = MagicMock()
-        handler.authenticated = MagicMock(return_value=False)
+        handler.session_token = MagicMock(return_value=None)
+        handler.context.return_value[2]["remember"] = True
         handler.do_GET()
         handler.reply.assert_called_once_with(401)
         handler.reply.reset_mock()
-        handler.authenticated.return_value = True
+        handler.session_token.return_value = "valid-token"
         handler.do_GET()
         handler.reply.assert_called_once_with(204)
+
+    def test_session_grant_admits_one_document_but_allows_assets(self):
+        import time
+        with LockServer(("127.0.0.1", 0)) as gateway:
+            self.assertTrue(gateway.issue_page_grant("token", "/page?q=1", time.time() + 120))
+            for path, navigation, method in (("/page", True, "GET"), ("/asset", False, "GET"), ("/page?q=1", True, "POST")):
+                self.assertFalse(gateway.use_page_grant("token", path, navigation, method))
+            self.assertTrue(gateway.use_page_grant("token", "/page?q=1", True, "GET"))
+            self.assertFalse(gateway.use_page_grant("token", "/page?q=1", True, "GET"))
+            self.assertTrue(gateway.use_page_grant("token", "/asset.js", False, "GET"))
+            self.assertTrue(gateway.use_page_grant("token", "/api", False, "POST"))
+
+    def test_browser_fetch_accepting_html_is_not_a_page_reload(self):
+        handler = object.__new__(LockHandler)
+        handler.headers = {"Sec-Fetch-Mode": "cors", "Accept": "text/html"}
+        self.assertFalse(handler.is_navigation("GET"))
+        handler.headers["Sec-Fetch-Mode"] = "navigate"
+        self.assertTrue(handler.is_navigation("GET"))
 
     def test_redirect_is_local(self):
         for value in ("//other.test", "/\\other.test", "/.observatory-lock/login", "/x\ny"):
