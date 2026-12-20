@@ -19,6 +19,21 @@ class DeploymentTests(unittest.TestCase):
         self.stage = self.base / 'stage'; self.stage.mkdir()
         self.backup = self.base / 'backup'
 
+    def test_site_polling_default_and_override_do_not_affect_server(self):
+        sites = self.base / 'websites'
+        def site(name, **options):
+            git = {'repository': 'owner/project', **options}
+            self.write(sites / name, 'config.json', json.dumps({'type': 'static', 'github': git}))
+        site('inherit')
+        site('override', interval_seconds=300)
+        deployments = DeploymentService(self.base)
+        self.assertEqual(deployments.targets()['site-inherit'][0]['interval_seconds'], 300)
+        self.write(self.base, 'config.json', json.dumps({'site_updates': {'interval_seconds': 600}}))
+        targets = deployments.targets()
+        self.assertEqual(targets['site-inherit'][0]['interval_seconds'], 600)
+        self.assertEqual(targets['site-override'][0]['interval_seconds'], 300)
+        self.assertEqual(targets['server'][0]['interval_seconds'], 900)
+
     def write(self, root, name, content):
         p = root / name; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(content); return digest(p)
 

@@ -35,7 +35,19 @@ def relative_path(value: str) -> str:
     return p.as_posix()
 
 
-def github_config(value: dict) -> dict:
+SITE_POLL_SECONDS = 300
+
+
+def site_update_interval(settings):
+    if not isinstance(settings, dict) or set(settings) - {'interval_seconds'}:
+        raise ValueError('site_updates accepts only interval_seconds')
+    interval = settings.get('interval_seconds', SITE_POLL_SECONDS)
+    if type(interval) is not int or not 60 <= interval <= 86400:
+        raise ValueError('site_updates.interval_seconds must be an integer from 60 to 86400')
+    return interval
+
+
+def github_config(value: dict, default_interval=SITE_POLL_SECONDS) -> dict:
     if not isinstance(value, dict): raise ValueError('github must be an object')
     if set(value) - {'repository', 'transport', 'identity', 'auto_update', 'interval_seconds', 'preserve', 'source'}:
         raise ValueError('Unknown GitHub configuration field')
@@ -48,7 +60,7 @@ def github_config(value: dict) -> dict:
     if not isinstance(identity, str) or (identity and (transport != 'ssh' or not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,100}', identity))):
         raise ValueError('SSH identity must name a file in ~/.ssh')
     auto = value.get('auto_update', False)
-    interval = value.get('interval_seconds', 300)
+    interval = value.get('interval_seconds', default_interval)
     if type(auto) is not bool or type(interval) is not int or not 60 <= interval <= 86400:
         raise ValueError('auto_update must be boolean and interval_seconds 60–86400')
     preserve = value.get('preserve', [])
@@ -393,16 +405,17 @@ class DeploymentService:
 
     def targets(self):
         targets = {}
+        settings = read_state(self.root / 'config.json')
+        interval = site_update_interval(settings.get('site_updates', {}))
         for folder in (self.root / 'websites').iterdir():
             if folder.name == 'server_dashboard' or folder.is_symlink() or not folder.is_dir() or not re.fullmatch(r'[a-z0-9_-]{1,64}', folder.name): continue
             try:
                 cfg = json.loads((folder / 'config.json').read_text())
                 if isinstance(cfg, dict) and 'github' in cfg:
                     if cfg.get('type') not in {'static', 'python', 'php'}: continue
-                    targets['site-'+folder.name] = (github_config(cfg['github']), folder / 'website', cfg)
+                    targets['site-'+folder.name] = (github_config(cfg['github'], interval), folder / 'website', cfg)
             except (OSError, ValueError, TypeError): continue
-        settings = read_state(self.root / 'config.json').get('server_updates', {})
-        targets['server'] = (server_update_config(settings), self.root, {})
+        targets['server'] = (server_update_config(settings.get('server_updates', {})), self.root, {})
         return targets
 
     @staticmethod

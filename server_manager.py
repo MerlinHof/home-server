@@ -38,7 +38,7 @@ from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 
 from support.monitoring import MonitoringStore
-from support.deployments import DeploymentService, github_config, server_update_config
+from support.deployments import DeploymentService, github_config, server_update_config, site_update_interval
 from support.site_config import compact_global, compact_site, RUNTIME_FIELDS
 from support.site_lock import LockServer, PREFIX as LOCK_PREFIX, PORT as LOCK_PORT
 from support.php_runtime import PHP_PACKAGES, PHP_SOCKET, fpm_running, fpm_service
@@ -69,14 +69,16 @@ def load_server_config() -> dict[str, Any]:
         raise SystemExit(f"Invalid {SERVER_CONFIG_FILE}: {exc}") from exc
     if not isinstance(data, dict):
         raise SystemExit(f"Invalid {SERVER_CONFIG_FILE}: root must be an object")
-    allowed = {"monitoring", "manager", "python", "logs", "server_control", "server_updates"}
+    allowed = {"monitoring", "manager", "python", "logs", "server_control", "server_updates", "site_updates"}
     unknown = set(data) - allowed
     if unknown:
         raise SystemExit(f"Invalid {SERVER_CONFIG_FILE}: unknown section {sorted(unknown)[0]!r}")
     for section in allowed:
         if not isinstance(data.get(section, {}), dict):
             raise SystemExit(f"Invalid {SERVER_CONFIG_FILE}: {section!r} must be an object")
-    try: server_update_config(data.get("server_updates", {}))
+    try:
+        server_update_config(data.get("server_updates", {}))
+        site_update_interval(data.get("site_updates", {}))
     except ValueError as error: raise SystemExit(f"Invalid {SERVER_CONFIG_FILE}: {error}") from error
     numeric_limits = {
         "monitoring": {"snapshot_seconds": (1, 60)},

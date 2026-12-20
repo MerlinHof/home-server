@@ -614,7 +614,10 @@ class Handler(SimpleHTTPRequestHandler):
                     github = None
                     if site_type == "github":
                         if name == "server_dashboard": raise ValueError("Reserved website name")
-                        github = github_config(body.get("github", {}))
+                        source_config = body.get("github", {})
+                        github = github_config(source_config)
+                        if "interval_seconds" not in source_config:
+                            github.pop("interval_seconds")
                         site_type = str(body.get("runtime", "static"))
                         if site_type not in {"static", "python", "php"}: raise ValueError("Invalid GitHub runtime")
                     if site_type not in {"static", "python", "php", "proxy"}: raise ValueError("Invalid website type")

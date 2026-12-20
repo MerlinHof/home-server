@@ -26,6 +26,10 @@ class SiteManagementTests(unittest.TestCase):
         self.assertEqual(compact_site(raw), expected)
         self.assertEqual(compact_site(expected), expected)
 
+    def test_compaction_does_not_remove_explicit_polling_override(self):
+        site = {"type": "static", "github": {"repository": "a/b", "interval_seconds": 300}}
+        self.assertEqual(compact_site(site)["github"]["interval_seconds"], 300)
+
     def test_scan_compacts_valid_config_only(self):
         with tempfile.TemporaryDirectory() as temp:
             sites = Path(temp)

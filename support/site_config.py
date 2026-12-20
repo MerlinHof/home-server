@@ -1,6 +1,6 @@
 """Canonical on-disk configs; never discard unrecognised non-empty settings."""
 
-from support.deployments import github_config, server_update_config
+from support.deployments import github_config, server_update_config, site_update_interval
 from support.site_lock import normalize_password
 
 RUNTIME_FIELDS = {
@@ -43,9 +43,12 @@ def compact_site(raw):
                    if k not in {"identity", "source", "transport", "preserve", "interval_seconds", "auto_update"} or not absent(v)}
             if git.get("transport", "https") == "https":
                 git.pop("identity", None)
+        explicit_interval = isinstance(git, dict) and "interval_seconds" in git
         git = github_config(git)
         defaults = {"source": ".", "transport": "https", "identity": "", "preserve": [],
-                    "interval_seconds": 300, "auto_update": False}
+                    "auto_update": False}
+        if not explicit_interval:
+            git.pop("interval_seconds")
         cfg["github"] = {k: v for k, v in git.items() if k not in defaults or v != defaults[k]}
     if "password" in cfg:
         cfg["password"] = normalize_password(cfg["password"])
@@ -65,6 +68,8 @@ def compact_global(raw):
                 if value.get("transport", "https") == "https":
                     value.pop("identity", None)
                 server_update_config(value)
+            elif key == "site_updates":
+                site_update_interval(value)
         if not absent(value):
             cfg[key] = value
     return cfg
