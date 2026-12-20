@@ -153,14 +153,14 @@ class LockHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         context = self.context()
         if not context: return self.reply(403)
-        if self.path == PREFIX + "/verify":
+        path = urlsplit(self.path)
+        if path.path == PREFIX + "/verify":
             if self.authenticated(context): return self.reply(204)
             original = safe_next(self.headers.get("X-Forwarded-Uri", "/"))
             if self.headers.get("X-Forwarded-Method") == "GET" and "text/html" in self.headers.get("Accept", ""):
                 from urllib.parse import urlencode
                 return self.reply(303, Location=PREFIX + "/login?" + urlencode({"next": original}))
             return self.reply(401)
-        path = urlsplit(self.path)
         if path.path != PREFIX + "/login": return self.reply(404)
         destination = safe_next(parse_qs(path.query).get("next", ["/"])[0])
         if self.authenticated(context): return self.reply(303, Location=destination)

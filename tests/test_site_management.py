@@ -70,6 +70,20 @@ class SiteManagementTests(unittest.TestCase):
         handler.send_header.assert_any_call("Referrer-Policy", "same-origin")
         self.assertIn(b'method="post"', handler.wfile.write.call_args.args[0])
 
+    def test_gateway_accepts_forwarded_queries_without_bypassing_auth(self):
+        handler = object.__new__(LockHandler)
+        handler.path = "/.observatory-lock/verify?action=years"
+        handler.context = MagicMock(return_value=("demo", "example.com", {}))
+        handler.headers = {}
+        handler.reply = MagicMock()
+        handler.authenticated = MagicMock(return_value=False)
+        handler.do_GET()
+        handler.reply.assert_called_once_with(401)
+        handler.reply.reset_mock()
+        handler.authenticated.return_value = True
+        handler.do_GET()
+        handler.reply.assert_called_once_with(204)
+
     def test_redirect_is_local(self):
         for value in ("//other.test", "/\\other.test", "/.observatory-lock/login", "/x\ny"):
             self.assertEqual(safe_next(value), "/")
